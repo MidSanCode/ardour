@@ -902,6 +902,13 @@ void
 ControlProtocolManager::establish (Session& s)
 {
 	set_session (&s);
+	/* Most hosts load global control-surface state before creating a session.
+	 * A host without an RC/config loader (notably Android) has no such state;
+	 * in that case an empty default is equivalent to no configured devices. */
+	if (!pending_state) {
+		XMLNode empty_state (state_node_name);
+		set_state (empty_state, 0);
+	}
 	use_state ();
 
 	/* Catch up with session selection */
@@ -1099,4 +1106,3 @@ ControlProtocolManager::do_surface_callback (bool only_once, SurfaceCallbackType
 		}
 	}
 }
-
