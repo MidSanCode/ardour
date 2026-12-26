@@ -58,6 +58,7 @@
 #include "ardour/audioengine.h"
 #include "ardour/audiofilesource.h"
 #include "ardour/audioregion.h"
+#include "ardour/control_protocol_manager.h"
 #include "ardour/dB.h"
 #include "ardour/export_preset.h"
 #include "ardour/export_profile_manager.h"
@@ -869,6 +870,13 @@ do_init (Paths const& paths)
 	if (!ARDOUR::init (true, "")) {
 		return error_reply ("libardour failed to initialize");
 	}
+
+	/* Desktop startup loads global control-surface state from ardour.rc before
+	 * a session can be established. The mobile host has no RC loader, so seed
+	 * the manager with an empty state; a loaded session's ControlProtocols node
+	 * can still replace it in Session::set_state(). */
+	XMLNode control_protocol_state (ControlProtocolManager::state_node_name);
+	ControlProtocolManager::instance ().set_state (control_protocol_state, 0);
 
 	event_loop = new BridgeEventLoop ();
 	PBD::EventLoop::set_event_loop_for_thread (event_loop);
