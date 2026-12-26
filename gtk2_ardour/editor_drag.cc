@@ -788,19 +788,30 @@ RegionSlipContentsDrag::motion (GdkEvent* event, bool first_move)
 		for (auto & sd : draggables) {
 			sd->region ()->clear_changes ();
 			sd->drag_start (); // this allows the region to draw itself 'transparently' while we drag it
+			/* Prevent region property changes during drag
+			 * as ARDOUR:Session::butler_transport_work might slow down waveform update
+			 */
+			sd->region ()->suspend_property_changes ();
+			AudioRegionView* arv = dynamic_cast<AudioRegionView*> (sd);
+			if (Config->get_automation_follows_content() && arv) {
+				arv->set_envelope_shifting (true);
+			}
 		}
 
 	} else {
 		for (auto & sd : draggables) {
 			timecnt_t  slippage = adjusted_current_time (event, false).distance (last_pointer_time ());
 			sd->region()->move_start (slippage);
+			/* fake region property change to update waveforms while property changes are suspended */
+			RegionView* rv = static_cast<RegionView*> (sd);
+			rv->region_changed (ARDOUR::Properties::start);
 		}
 		show_verbose_cursor_time (_primary->region ()->start ());
 	}
 }
 
 void
-RegionSlipContentsDrag::finished (GdkEvent*, bool movement_occurred)
+RegionSlipContentsDrag::finished (GdkEvent* event, bool movement_occurred)
 {
 	if (!movement_occurred) {
 		aborted (movement_occurred);
@@ -810,14 +821,37 @@ RegionSlipContentsDrag::finished (GdkEvent*, bool movement_occurred)
 	for (auto & sd: draggables) {
 		editing_context.add_command (new StatefulDiffCommand (sd->region ()));
 		sd->drag_end ();
+		if (Config->get_automation_follows_content()) {
+			AudioRegionView* arv = dynamic_cast<AudioRegionView*> (sd);
+			std::shared_ptr<AudioRegion> ar = dynamic_pointer_cast<AudioRegion> (sd->region());
+			/* shift envelope & fx lines */
+			if (ar) {
+				ar->move_automation_to_new_start ();
+			}
+			if (arv) {
+				arv->set_envelope_shifting (false);
+			}
+		}
+		sd->region ()->resume_property_changes ();
+
 	}
 
 	editing_context.commit_reversible_command ();
 }
 
 void
-RegionSlipContentsDrag::aborted (bool)
+RegionSlipContentsDrag::aborted (bool movement_occured)
 {
+	if (movement_occured) {
+		for (auto & sd: draggables) {
+			AudioRegionView* arv = dynamic_cast<AudioRegionView*> (sd);
+			if (Config->get_automation_follows_content() && arv) {
+				arv->set_envelope_shifting (false);
+			}
+			sd->region ()->resume_property_changes ();
+		}
+	}
+
 	/* ToDo: revert to the original region properties */
 	editing_context.abort_reversible_command ();
 }
@@ -1898,7 +1932,7 @@ RegionMoveDrag::finished_copy (bool const changed_position, bool const changed_t
 
 	/* Ripple marks & ranges if appropriate */
 
-	if (_editor.should_ripple_all () && _primary->region ()->playlist ()) {
+	if (_editor.should_ripple_all () && primary_playlist) {
 		_editor.ripple_marks (primary_playlist, extent_min, extent_min.distance (extent_max));
 	}
 
@@ -2679,7 +2713,7 @@ VideoTimeLineDrag::finished (GdkEvent* /*event*/, bool movement_occurred)
 	XMLNode& after = ARDOUR_UI::instance ()->video_timeline->get_state ();
 	editing_context.session ()->add_command (new MementoCommand<VideoTimeLine> (*(ARDOUR_UI::instance ()->video_timeline), &before, &after));
 
-	for (list<AVDraggingView>::iterator i = _views.begin (); i != _views.end (); ++i) {	
+	for (list<AVDraggingView>::iterator i = _views.begin (); i != _views.end (); ++i) {
 	i->view->drag_end ();
 		i->view->region ()->resume_property_changes ();
 
@@ -2815,6 +2849,9 @@ TrimDrag::motion (GdkEvent* event, bool first_move)
 
 			if (arv) {
 				arv->temporarily_hide_envelope ();
+				if (_operation == StartTrim) {
+					arv->set_envelope_shifting (true);
+				}
 			}
 
 			if (insert_result.second) {
@@ -3026,13 +3063,15 @@ TrimDrag::finished (GdkEvent* event, bool movement_occurred)
 		editing_context.commit_reversible_command ();
 
 	} else {
-		/* no mouse movement */
-		if (adjusted_current_time (event) != adjusted_time (_drags->current_pointer_time (), event, false)) {
-			_editor.point_trim (event, adjusted_current_time (event));
-		}
+		/* no mouse movement. do nothing*/
 	}
 
 	for (auto const & dragging_view: _views) {
+		AudioRegionView* arv = dynamic_cast<AudioRegionView*> (dragging_view.view);
+		if (_operation == StartTrim && arv) {
+			arv->set_envelope_shifting (false);
+		}
+
 		dragging_view.view->region ()->resume_property_changes ();
 	}
 }
@@ -3054,6 +3093,10 @@ TrimDrag::aborted (bool movement_occurred)
 	}
 
 	for (list<DraggingView>::const_iterator i = _views.begin (); i != _views.end (); ++i) {
+		AudioRegionView* arv = dynamic_cast<AudioRegionView*> (i->view);
+		if (_operation == StartTrim && arv) {
+			arv->set_envelope_shifting (false);
+		}
 		i->view->region ()->resume_property_changes ();
 	}
 }
@@ -4811,7 +4854,6 @@ ControlPointDrag::ControlPointDrag (EditingContext& e, ArdourCanvas::Item* i)
 	, _fixed_grab_y (0.0)
 	, _cumulative_y_drag (0.0)
 	, _pushing (false)
-	, _final_index (0)
 {
 	if (_zero_gain_fraction < 0.0) {
 		_zero_gain_fraction = gain_to_slider_position_with_max (dB_to_coefficient (0.0), Config->get_max_gain ());
@@ -4924,15 +4966,32 @@ ControlPointDrag::motion (GdkEvent* event, bool first_motion)
 		float const initial_fraction = 1.0 - (_fixed_grab_y / _point->line ().height ());
 		editing_context.begin_reversible_command (_("automation event move"));
 		_point->line ().start_drag_single (_point, _fixed_grab_x, initial_fraction);
+		_dragged_lines.push_back(&_point->line ());
+
+		/* we may have selected points in other automation lines, start drag of them too */
+		for (auto & point : editing_context.get_selection ().points) {
+			if (std::find(_dragged_lines.begin(), _dragged_lines.end(), &point->line ()) == _dragged_lines.end()) {
+				_dragged_lines.push_back(&point->line ());
+				point->line ().start_drag_single (point, _fixed_grab_x, initial_fraction);
+			}
+		}
 	}
 
 	pair<float, float> result;
-	result = _point->line ().drag_motion (dt, fraction, false, _pushing, _final_index);
+	result = _point->line ().drag_motion (dt, fraction, false, _pushing);
 	show_verbose_cursor_text (_point->line ().get_verbose_cursor_relative_string (result.first, result.second));
 
 	timepos_t const offset = _point->line ().get_origin ().shift_earlier (_point->line ().offset ());
 	double px = _point->get_x () + editing_context.time_to_pixel_unrounded (offset);
 	editing_context.set_snapped_cursor_position (timepos_t (editing_context.pixel_to_sample (px)));
+
+	/* move other selected lines, if any */
+	for (std::vector<AutomationLine*>::iterator line = _dragged_lines.begin (); line != _dragged_lines.end (); ++line) {
+		if (*line != &_point->line ()) {
+			(*line)->drag_motion (dt, fraction, false, _pushing);
+		}
+	}
+
 }
 
 void
@@ -4945,7 +5004,12 @@ ControlPointDrag::finished (GdkEvent* event, bool movement_occurred)
 		}
 
 	} else {
-		_point->line ().end_drag (_pushing, _final_index);
+
+		for (std::vector<AutomationLine*>::iterator line = _dragged_lines.begin (); line != _dragged_lines.end (); ++line) {
+			(*line)->end_drag (_pushing);
+		}
+		_dragged_lines.clear ();
+
 		editing_context.commit_reversible_command ();
 	}
 }
@@ -4953,7 +5017,10 @@ ControlPointDrag::finished (GdkEvent* event, bool movement_occurred)
 void
 ControlPointDrag::aborted (bool)
 {
-	_point->line ().reset ();
+	for (std::vector<AutomationLine*>::iterator line = _dragged_lines.begin (); line != _dragged_lines.end (); ++line) {
+		(*line)->reset ();
+	}
+	_dragged_lines.clear ();
 }
 
 bool
@@ -5053,7 +5120,6 @@ LineDrag::motion (GdkEvent* event, bool first_move)
 	cy = min ((double)_line->height (), cy);
 
 	double const fraction = 1.0 - (cy / _line->height ());
-	uint32_t     ignored;
 
 	if (first_move) {
 		float const initial_fraction = 1.0 - (_fixed_grab_y / _line->height ());
@@ -5065,7 +5131,7 @@ LineDrag::motion (GdkEvent* event, bool first_move)
 	/* we are ignoring x position for this drag, so we can just pass in anything */
 	pair<float, float> result;
 
-	result = _line->drag_motion (timecnt_t (time_domain ()), fraction, true, false, ignored);
+	result = _line->drag_motion (timecnt_t (time_domain ()), fraction, true, false);
 	show_verbose_cursor_text (_line->get_verbose_cursor_relative_string (result.first, result.second));
 }
 
@@ -5074,7 +5140,7 @@ LineDrag::finished (GdkEvent* event, bool movement_occurred)
 {
 	if (movement_occurred) {
 		motion (event, false);
-		_line->end_drag (false, 0);
+		_line->end_drag (false);
 		if (have_command) {
 			editing_context.commit_reversible_command ();
 			have_command = false;
@@ -5166,14 +5232,18 @@ FeatureLineDrag::motion (GdkEvent*, bool)
 void
 FeatureLineDrag::finished (GdkEvent*, bool)
 {
+	editing_context.begin_reversible_command (X_("move transient"));
 	_arv = reinterpret_cast<AudioRegionView*> (_item->get_data ("regionview"));
+	_arv->region()->clear_changes ();
 	_arv->update_transient (_before, _before);
+	editing_context.add_command (new StatefulDiffCommand (_arv->region()));
+	editing_context.commit_reversible_command ();
 }
 
 void
 FeatureLineDrag::aborted (bool)
 {
-	//_line->reset ();
+	_arv->region_changed (ARDOUR::Properties::valid_transients);
 }
 
 RubberbandSelectDrag::RubberbandSelectDrag (EditingContext& ec, ArdourCanvas::Item* i, std::function<bool(GdkEvent*,timepos_t const &)> cf)
@@ -6531,20 +6601,29 @@ AutomationRangeDrag::motion (GdkEvent*, bool first_move)
 		if (!_ranges.empty ()) {
 			/* add guard points */
 			for (list<TimelineRange>::const_iterator i = _ranges.begin (); i != _ranges.end (); ++i) {
-				timepos_t const half = (i->start () + i->end ()).scale (ratio_t (1, 2));
+
 
 				for (list<Line>::iterator j = _lines.begin (); j != _lines.end (); ++j) {
-					if (j->range.first > i->start () || j->range.second < i->start ()) {
-						continue;
-					}
 
 					std::shared_ptr<AutomationList> the_list = j->line->the_list ();
+
+					/* convert range time domain to the line's time domain */
+					timepos_t start = i->start ();
+					timepos_t end = i->end ();
+					start.set_time_domain (the_list->time_domain ());
+					end.set_time_domain (the_list->time_domain ());
+
+					timepos_t const half = (start + end).scale (ratio_t (1, 2));
+
+					if (j->range.first > start || j->range.second < start) {
+						continue;
+					}
 
 					/* j is the line that this audio range starts in; fade into it;
 					 * 64 samples length plucked out of thin air.
 					 */
 
-					timepos_t a = i->start () + timepos_t (64);
+					timepos_t a = start + timepos_t (64);
 					if (a > half) {
 						a = half;
 					}
@@ -6553,13 +6632,8 @@ AutomationRangeDrag::motion (GdkEvent*, bool first_move)
 					 * relative to the line origin
 					*/
 
-					timepos_t p (j->line->get_origin ().distance (i->start ()));
+					timepos_t p (j->line->get_origin ().distance (start));
 					timepos_t q (j->line->get_origin ().distance (a));
-
-					/* XXX arguably ControlList::editor_add() should do this */
-
-					p.set_time_domain (the_list->time_domain ());
-					q.set_time_domain (the_list->time_domain ());
 
 					/* get start&end values to use for guard points *before* we add points to the list */
 					/* in the case where no data exists on the line, p_value = q_value = initial_value */
@@ -6578,28 +6652,32 @@ AutomationRangeDrag::motion (GdkEvent*, bool first_move)
 
 				/* same thing for the end */
 				for (list<Line>::iterator j = _lines.begin (); j != _lines.end (); ++j) {
-					if (j->range.first > i->end () || j->range.second < i->end ()) {
-						continue;
-					}
 
 					std::shared_ptr<AutomationList> the_list = j->line->the_list ();
+
+					/* convert range time domain to the line's time domain */
+					timepos_t start = i->start ();
+					timepos_t end = i->end ();
+					start.set_time_domain (the_list->time_domain ());
+					end.set_time_domain (the_list->time_domain ());
+
+					timepos_t const half = (start + end).scale (ratio_t (1, 2));
+
+					if (j->range.first > end || j->range.second < end) {
+						continue;
+					}
 
 					/* j is the line that this audio range starts in; fade out of it;
 					 * 64 samples length plucked out of thin air.
 					 */
 
-					timepos_t b = i->end ().earlier (timepos_t (64));
+					timepos_t b = end.earlier (timepos_t (64));
 					if (b < half) {
 						b = half;
 					}
 
 					timepos_t p (j->line->get_origin ().distance (b));
-					timepos_t q (j->line->get_origin ().distance (i->end ()));
-
-					/* XXX arguably ControlList::editor_add() should do this */
-
-					p.set_time_domain (the_list->time_domain ());
-					q.set_time_domain (the_list->time_domain ());
+					timepos_t q (j->line->get_origin ().distance (end));
 
 					XMLNode&   before = the_list->get_state ();
 					bool const add_p  = the_list->editor_add (p, value (the_list, p), false);
@@ -6618,6 +6696,7 @@ AutomationRangeDrag::motion (GdkEvent*, bool first_move)
 			 * points lists in the Line structs.
 			 */
 			for (list<Line>::iterator i = _lines.begin (); i != _lines.end (); ++i) {
+				std::shared_ptr<AutomationList> the_list = i->line->the_list ();
 				uint32_t const N = i->line->npoints ();
 				for (uint32_t j = 0; j < N; ++j) {
 					/* here's a control point on this line */
@@ -6631,7 +6710,17 @@ AutomationRangeDrag::motion (GdkEvent*, bool first_move)
 
 					/* see if it's inside a range */
 					list<TimelineRange>::const_iterator k = _ranges.begin ();
-					while (k != _ranges.end () && (k->start () >= w || k->end () <= w)) {
+					while (k != _ranges.end ()) {
+
+						/* convert range time domain to the line's time domain before comparing */
+						timepos_t start = k->start ();
+						timepos_t end = k->end ();
+						start.set_time_domain (the_list->time_domain ());
+						end.set_time_domain (the_list->time_domain ());
+						if (start < w && end > w) {
+							break;
+						}
+
 						++k;
 					}
 
@@ -6653,8 +6742,7 @@ AutomationRangeDrag::motion (GdkEvent*, bool first_move)
 		float const f = y_fraction (current_pointer_y ());
 		/* we are ignoring x position for this drag, so we can just pass in anything */
 		pair<float, float> result;
-		uint32_t           ignored;
-		result = l->line->drag_motion (timecnt_t (time_domain ()), f, true, false, ignored);
+		result = l->line->drag_motion (timecnt_t (time_domain ()), f, true, false);
 		show_verbose_cursor_text (l->line->get_verbose_cursor_relative_string (result.first, result.second));
 	}
 }
@@ -6668,7 +6756,7 @@ AutomationRangeDrag::finished (GdkEvent* event, bool motion_occurred)
 
 	motion (event, false);
 	for (list<Line>::iterator i = _lines.begin (); i != _lines.end (); ++i) {
-		i->line->end_drag (false, 0);
+		i->line->end_drag (false);
 	}
 
 	editing_context.commit_reversible_command ();
@@ -6842,7 +6930,7 @@ MidiLollipopsSelectDrag::select_things (int button_state, timepos_t const& x1, t
 	double const origin = (base.item_to_canvas (base.get())).y0 - _bounding_item->canvas_origin().y;
 
 	bool notes_selected = _display->midi_view ().select_notes_by_velocity (x1, x2, _display->y_position_to_velocity(y2 - origin), _display->y_position_to_velocity(y1 - origin),
-	    Keyboard::modifier_state_contains (button_state, Keyboard::TertiaryModifier));
+	    ArdourKeyboard::selection_type (button_state));
 
 	if (!notes_selected) {
 		RubberbandSelectDrag::select_things (button_state, x1, x2, y1, y2, drag_in_progress);
@@ -7407,7 +7495,7 @@ LollipopDrag::start_grab (GdkEvent *ev, Gdk::Cursor* c)
 {
 	Drag::start_grab (ev, c);
 
-	NoteBase* note = static_cast<NoteBase*> (_primary->get_data (X_("note")));
+	NoteBase* note = static_cast<NoteBase*> (_primary->get_data (X_("notebase")));
 	MidiView& view (_display->midi_view());
 
 	bool add = Keyboard::modifier_state_equals (ev->button.state, Keyboard::PrimaryModifier);
@@ -7432,7 +7520,7 @@ LollipopDrag::finished (GdkEvent *ev, bool did_move)
 	}
 
 	int velocity = _display->y_position_to_velocity (_primary->y0());
-	NoteBase* note = static_cast<NoteBase*> (_primary->get_data (X_("note")));
+	NoteBase* note = static_cast<NoteBase*> (_primary->get_data (X_("notebase")));
 
 	_display->midi_view().set_velocity (note, velocity);
 }
@@ -7446,7 +7534,7 @@ LollipopDrag::aborted (bool)
 void
 LollipopDrag::setup_pointer_offset ()
 {
-	NoteBase* note = static_cast<NoteBase*> (_primary->get_data (X_("note")));
+	NoteBase* note = static_cast<NoteBase*> (_primary->get_data (X_("notebase")));
 
 	if (_display->midi_view().show_source()) {
 		_pointer_offset = timepos_t (note->note()->time ()).distance (raw_grab_time ());

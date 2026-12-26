@@ -280,6 +280,9 @@ PianorollMidiView::ghosts_model_changed ()
 		lane->velocity_display->clear();
 		for (auto & ev : _events) {
 			lane->velocity_display->add_note (ev.second);
+			if (ev.second->selected ()) {
+				lane->velocity_display->note_selected (ev.second);
+			}
 		}
 	}
 }
@@ -376,16 +379,16 @@ PianorollMidiView::update_vertical_drag_selection (double y1, double y2, bool ex
 }
 
 bool
-PianorollMidiView::select_notes_by_velocity (Temporal::timepos_t const & start, Temporal::timepos_t const & end, int velocity_min, int velocity_max, bool add)
+PianorollMidiView::select_notes_by_velocity (Temporal::timepos_t const & start, Temporal::timepos_t const & end, int velocity_min, int velocity_max, ARDOUR::SelectionOperation op)
 {
     Pianoroll* p = static_cast<Pianoroll*>(&_editing_context);
 
     if (p->editing_policy () == Pianoroll::ActiveView) {
-        return MidiView::select_notes_by_velocity (start, end, velocity_min, velocity_max, add);
+        return MidiView::select_notes_by_velocity (start, end, velocity_min, velocity_max, op);
     } else if (p->editing_policy () == Pianoroll::AllViews) {
         bool ret = false;
         for (auto & [region,view] : p->get_region_view_map ()) {
-            if (view->MidiView::select_notes_by_velocity (start, end, velocity_min, velocity_max, add)) {
+            if (view->MidiView::select_notes_by_velocity (start, end, velocity_min, velocity_max, op)) {
                 ret = true;
             }
 		}

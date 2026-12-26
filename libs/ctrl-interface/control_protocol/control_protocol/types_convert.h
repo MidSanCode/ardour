@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2017 Robin Gareus <robin@gareus.org>
+ * Copyright (C) 2026 Paul Davis <paul@linuxaudiosystems.com>
  *
  * This program is free software; you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -16,21 +16,18 @@
  * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
  */
 
-#ifndef __CANVAS_NSGLVIEW_H__
-#define __CANVAS_NSGLVIEW_H__
+#pragma once
 
-#include <ydk/gdk.h>
+#ifdef COMPILER_MSVC
+#pragma warning(disable:4101)
+#endif
 
-namespace Gtkmm2ext
-{
-	class CairoCanvas;
+#include "pbd/enum_convert.h"
 
-	void* nsglview_create (CairoCanvas*, bool use_backing_scale);
-	void  nsglview_destroy (void*);
-	void  nsglview_overlay (void*, GdkWindow*);
-	void  nsglview_resize (void*, int x, int y, int w, int h);
-	void  nsglview_queue_draw (void*, int x, int y, int w, int h);
-	void  nsglview_set_visible (void*, bool);
+#include "control_protocol/types.h"
+
+namespace PBD {
+
+DEFINE_ENUM_CONVERT(ARDOUR::CPRequestedStatus)
 
 }
-#endif

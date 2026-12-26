@@ -325,9 +325,7 @@ Editor::Editor ()
 	, _visible_track_count (-1)
 	,  toolbar_selection_clock_table (2,3)
 	,  automation_mode_button (_("mode"))
-	, _all_region_actions_sensitized (false)
 	, _ignore_region_action (false)
-	, _last_region_menu_was_main (false)
 	, _track_selection_change_without_scroll (false)
 	, _editor_track_selection_change_without_scroll (false)
 	, _section_box (nullptr)
@@ -740,6 +738,14 @@ Editor::Editor ()
 
 	RegionView::RegionViewGoingAway.connect (*this, invalidator (*this),  std::bind (&Editor::catch_vanishing_regionview, this, _1), gui_context());
 
+	/* keep track of the track context menu state
+	 * NOTE: we use signal_selection_done instead of signal_hide
+	 * because the latter emits before the menu action callback
+	 */
+	track_context_menu.signal_selection_done().connect ([this]() { in_track_context_menu = false;});
+	track_selection_context_menu.signal_selection_done().connect ([this]() { in_track_context_menu = false;});
+	track_region_context_menu.signal_selection_done().connect ([this]() { in_track_context_menu = false;});
+
 	/* nudge stuff */
 
 	nudge_forward_button.set_name ("nudge button");
@@ -779,7 +785,6 @@ Editor::Editor ()
 	TimeAxisView::CatchDeletion.connect (*this, invalidator (*this), std::bind (&Editor::timeaxisview_deleted, this, _1), gui_context());
 
 	_ignore_region_action = false;
-	_last_region_menu_was_main = false;
 
 	_show_marker_lines = false;
 
@@ -940,10 +945,6 @@ Editor::catch_vanishing_regionview (RegionView *rv)
 	if (entered_regionview == rv) {
 		set_entered_regionview (0);
 	}
-
-	if (!_all_region_actions_sensitized) {
-		sensitize_all_region_actions (true);
-	}
 }
 
 void
@@ -963,12 +964,7 @@ Editor::set_entered_regionview (RegionView* rv)
 		entered_regionview->entered ();
 	}
 
-	if (!_all_region_actions_sensitized && _last_region_menu_was_main) {
-		/* This RegionView entry might have changed what region actions
-		   are allowed, so sensitize them all in case a key is pressed.
-		*/
-		sensitize_all_region_actions (true);
-	}
+	sensitize_the_right_region_actions (false);
 
 	if (rv) {
 		set_entered_track (&rv->get_time_axis_view());
@@ -1664,9 +1660,8 @@ Editor::popup_track_context_menu (int button, int32_t time, ItemType item_type, 
 	   in the menu.
 	*/
 	sensitize_the_right_region_actions (false);
-	_last_region_menu_was_main = false;
 
-	menu->signal_hide().connect (sigc::bind (sigc::mem_fun (*this, &Editor::sensitize_all_region_actions), true));
+	in_track_context_menu = true;
 	menu->popup (button, time);
 }
 
@@ -3804,7 +3799,7 @@ void
 Editor::reposition_and_zoom (samplepos_t pos, double spp)
 {
 	pending_visual_change.add (VisualChange::ZoomLevel);
-	pending_visual_change.samples_per_pixel = spp;
+	pending_visual_change.samples_per_pixel = std::max (1.0, spp);
 
 	pending_visual_change.add (VisualChange::TimeOrigin);
 	pending_visual_change.time_origin = pos;
@@ -4068,7 +4063,9 @@ Editor::_get_preferred_edit_position (EditIgnoreOption ignore, bool from_context
 	if (from_outside_canvas && (ep == EditAtMouse)) {
 		ep = EditAtPlayhead;
 	} else if (from_context_menu && (ep == EditAtMouse)) {
-		return timepos_t (canvas_event_sample (&context_click_event, 0, 0));
+		where = timepos_t (canvas_event_sample (&context_click_event, 0, 0));
+		snap_to (where);
+		return where;
 	}
 
 	if (entered_marker) {
@@ -4118,8 +4115,15 @@ Editor::_get_preferred_edit_position (EditIgnoreOption ignore, bool from_context
 	default:
 	case EditAtMouse:
 		if (!mouse_sample (ms, ignored)) {
-			/* XXX not right but what can we do ? */
-			return timepos_t ();
+			if (in_track_context_menu) {
+				/* we are in a context menu action that didn't set from_context_menu */
+				where = timepos_t (canvas_event_sample (&context_click_event, 0, 0));
+				snap_to (where);
+				break;
+			} else {
+				/* XXX not right but what can we do ? */
+				return timepos_t ();
+			}
 		}
 		where = timepos_t (ms);
 		snap_to (where);
@@ -5048,50 +5052,73 @@ struct TrackViewStripableSorter
   }
 };
 
+static int
+tav_distance (TrackViewList const& list, TimeAxisView* from, TimeAxisView* to, TimeAxisView* self)
+{
+	auto first = std::find (list.begin (), list.end(), from);
+	auto last  = std::find (list.begin (), list.end(), to);
+	int  rv    = 0;
+		while (first != last) {
+			/* skip hidden tracks and neighboring selected tracks that move along.
+			 * When moving up (self == to) we also need to count ourselves
+			 * (think: reverse iterator: incement before this test).
+			 */
+			if ((*first)->marked_for_display() && (!(*first)->selected () || *first == self)) {
+				++rv;
+			}
+			++first;
+		}
+	return rv;
+}
+
 void
 Editor::maybe_move_tracks ()
 {
-	for (auto & tv : track_views) {
+	/* assume track_views are sorted:
+	 * track_views.sort (TrackViewStripableSorter ());
+	 */
+	int distance = 0;
+	bool seen_drag = false;
 
-		if (!tv->marked_for_display () || (tv == track_drag->track)) {
+	for (auto & tv : track_views) {
+		if (tv == track_drag->track) {
+			seen_drag = true;
+		}
+
+		if (!tv->marked_for_display () || tv->selected ()) {
 			continue;
 		}
 
-		/* find the track the mouse pointer is within, and if
-		 * we're in the upper or lower half of it (depending on
-		 * drag direction, move the spacer.
-		 */
-
 		if (track_drag->current >= tv->y_position() && track_drag->current < (tv->y_position() + tv->effective_height())) {
-
-			if (track_drag->bump_track == tv) {
-				/* already bumped for this track */
-				break;
-			}
-
-			if (track_drag->direction < 0) {
-
-				/* dragging up */
-
+			if (!seen_drag) {
+				/* we need to move the track up.
+				 * Only do this when in the top-half of this track
+				 */
 				if (track_drag->current < (tv->y_position() + (tv->effective_height() / 2))) {
-					/* in top half of this track, move spacer */
-					track_drag->bump_track = tv;
-					move_selected_tracks (true);
-					track_drag->did_reorder = true;
+					distance = -tav_distance (track_views, tv, track_drag->track, track_drag->track); 
+					break;
 				}
-
-			} else if (track_drag->direction > 0) {
-
-				/* dragging down */
-
+			} else {
+				/* We need to move the track down
+				 * Only do this when in the top-half of this track
+				 */
 				if (track_drag->current > (tv->y_position() + (tv->effective_height() / 2))) {
-					track_drag->bump_track = tv;
-					move_selected_tracks (false);
-					track_drag->did_reorder = true;
+					distance = tav_distance (track_views, track_drag->track, tv, track_drag->track); 
+					break;
 				}
 			}
+		}
+	}
 
-			break;
+	if (distance != 0) {
+		PresentationInfo::ChangeSuspender cs;
+		while (distance > 0) {
+			--distance;
+			move_selected_tracks (false);
+		}
+		while (distance < 0) {
+			++distance;
+			move_selected_tracks (true);
 		}
 	}
 }
@@ -5753,9 +5780,8 @@ Editor::start_track_drag (TimeAxisView& tav, int y, Gtk::Widget& w, bool can_cha
 		track_drag->have_predrag_cursor = true;
 	}
 
-	track_drag->bump_track = nullptr;
 	track_drag->previous = yo;
-	track_drag->start = yo;
+	track_drag->current = yo;
 }
 
 void
@@ -5767,7 +5793,6 @@ Editor::mid_track_drag (GdkEventMotion* ev, Gtk::Widget& w)
 	if (track_drag->first_move) {
 
 		/* move threshold */
-
 		if (abs (yo - track_drag->previous) < (int) (4 * UIConfiguration::instance().get_ui_scale())) {
 			return;
 		}
@@ -5787,18 +5812,6 @@ Editor::mid_track_drag (GdkEventMotion* ev, Gtk::Widget& w)
 	}
 
 	track_drag->current = yo;
-
-	if (track_drag->current > track_drag->previous) {
-		if (track_drag->direction != 1) {
-			track_drag->bump_track = nullptr;
-			track_drag->direction = 1;
-		}
-	} else if (track_drag->current < track_drag->previous) {
-		if (track_drag->direction != -1) {
-			track_drag->bump_track = nullptr;
-			track_drag->direction = -1;
-		}
-	}
 
 	if (track_drag->current == track_drag->previous) {
 		return;

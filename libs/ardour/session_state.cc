@@ -333,19 +333,6 @@ Session::post_engine_init ()
 
 		Delivery::reset_panners ();
 
-		/* this will cause the CPM to instantiate any protocols that are in use
-		 * (or mandatory), which will pass it this Session, and then call
-		 * set_state() on each instantiated protocol to match stored state.
-		 */
-
-		ControlProtocolManager::instance().set_session (this);
-
-		_butler->delegate (std::bind (&Session::probe_ctrl_surfaces, this));
-
-		/* This must be done after the ControlProtocolManager set_session above,
-		   as it will set states for ports which the ControlProtocolManager creates.
-		*/
-
 		// XXX set state of MIDI::Port's
 		// MidiPortManager::instance()->set_port_states (Config->midi_port_states ());
 
@@ -355,11 +342,20 @@ Session::post_engine_init ()
 
 		hookup_io ();
 
-		/* Let control protocols know that we are now all connected, so they
+		/* this will cause the CPM to instantiate any protocols that are in use
+		 * (or mandatory), which will pass it this Session, and then call
+		 *
+		 * Let control protocols know that we are now all connected, so they
 		 * could start talking to surfaces if they want to.
 		 */
 
-		ControlProtocolManager::instance().midi_connectivity_established (true);
+		ControlProtocolManager::instance().establish (*this);
+
+		/* This must be done after the ControlProtocolManager set_session above,
+		   as it will set states for ports which the ControlProtocolManager creates.
+		*/
+
+		_butler->delegate (std::bind (&Session::probe_ctrl_surfaces, this));
 
 		if (_is_new && !no_auto_connect()) {
 			PBD::Mutex::Lock lm (AudioEngine::instance()->process_lock());
@@ -788,8 +784,6 @@ Session::remove_state (string snapshot_name)
 int
 Session::save_state (string snapshot_name, bool pending, bool switch_to_snapshot, bool template_only, bool for_archive, bool only_used_assets)
 {
-	DEBUG_TRACE (DEBUG::Locale, string_compose ("Session::save_state locale '%1'\n", setlocale (LC_NUMERIC, NULL)));
-
 	/* only_used_assets is only possible when archiving */
 	assert (!only_used_assets || for_archive);
 	/* template and archive are exclusive */
@@ -799,15 +793,39 @@ Session::save_state (string snapshot_name, bool pending, bool switch_to_snapshot
 	/* pending saves are for current snapshot only */
 	assert (!pending || ((snapshot_name.empty () || snapshot_name == _current_snapshot_name) && !template_only && !for_archive));
 
+	SessionSaveDisposition sd = SaveSnapshot;
+	if (pending) {
+		sd = SavePending;
+	} else if (switch_to_snapshot) {
+		sd = SaveSnapshotAndSwitch;
+	} else if (template_only) {
+		sd = SaveTemplate;
+	} else if (for_archive) {
+		if (only_used_assets) {
+			sd = ArchiveOnlyUsedAssets;
+		} else {
+			sd = ArchiveWithAllSources;
+		}
+	}
+	return save_state_full (snapshot_name, sd);
+
+}
+
+int
+Session::save_state_full (std::string snapshot_name, SessionSaveDisposition ssd)
+{
+	DEBUG_TRACE (DEBUG::Locale, string_compose ("Session::save_state locale '%1'\n", setlocale (LC_NUMERIC, NULL)));
 	XMLTree tree;
 	std::string xml_path(_session_dir->root_path());
 
-	if (!pending) {
+	if (ssd != SavePending) {
 		/* Prevent destructive edits after explicit save or snapshot changes.
 		 * Otherwise this one can delete sources used by other snapshot
 		 */
 		reset_last_capture_sources ();
 	}
+
+	const bool for_archive = ssd == ArchiveOnlyUsedAssets || ssd == ArchiveWithAllSources;
 
 	/* prevent concurrent saves from different threads */
 
@@ -823,24 +841,23 @@ Session::save_state (string snapshot_name, bool pending, bool switch_to_snapshot
 
 	if (_suspend_save.load ()) {
 		/* StateProtector cannot be used for templates or save-as */
-		assert (!template_only && !switch_to_snapshot && !for_archive && (snapshot_name.empty () || snapshot_name == _current_snapshot_name));
-		if (pending) {
+		if (ssd == SavePending) {
 			_save_queued_pending = true;
 		} else {
 			_save_queued = true;
 		}
 		return 1;
 	}
-	if (pending) {
+	if (ssd == SavePending) {
 		_save_queued_pending = false;
 	} else {
 		_save_queued = false;
 	}
 
 	snapshot_t fork_state = NormalSave;
-	if (!snapshot_name.empty() && snapshot_name != _current_snapshot_name && !template_only && !pending && !for_archive) {
+	if (!snapshot_name.empty() && snapshot_name != _current_snapshot_name && (ssd == SaveSnapshot || ssd == SaveSnapshotAndSwitch)) {
 		/* snapshot, close midi */
-		fork_state = switch_to_snapshot ? SwitchToSnapshot : SnapshotKeep;
+		fork_state = ssd == SaveSnapshotAndSwitch ? SwitchToSnapshot : SnapshotKeep;
 	}
 
 #ifndef NDEBUG
@@ -864,26 +881,33 @@ Session::save_state (string snapshot_name, bool pending, bool switch_to_snapshot
 	SessionSaveUnderway (); /* EMIT SIGNAL */
 
 	bool mark_as_clean = true;
-	if (!snapshot_name.empty() && !switch_to_snapshot) {
+	if (!snapshot_name.empty() && ssd != SaveSnapshotAndSwitch) {
 		mark_as_clean = false;
 	}
 
-	if (template_only) {
+	if (ssd == SaveTemplate || ssd == SaveAsSession) {
 		mark_as_clean = false;
-		tree.set_root (&get_template());
+
+		/* if we don't disable rec-enable, diskstreams
+		 * will believe they need to store their capture
+		 * sources in their state node.
+		 */
+		disable_record (false);
+
+		tree.set_root (&state (ssd, NormalSave));
 	} else {
-		tree.set_root (&state (false, fork_state, for_archive, only_used_assets));
+		tree.set_root (&state (ssd, fork_state));
 	}
 
 	if (snapshot_name.empty()) {
 		snapshot_name = _current_snapshot_name;
-	} else if (switch_to_snapshot) {
+	} else if (ssd == SaveSnapshotAndSwitch) {
 		set_snapshot_name (snapshot_name);
 	}
 
 	assert (!snapshot_name.empty());
 
-	if (!pending) {
+	if (ssd != SavePending) {
 
 		/* proper save: use statefile_suffix (.ardour in English) */
 
@@ -932,7 +956,7 @@ Session::save_state (string snapshot_name, bool pending, bool switch_to_snapshot
 
 	//Mixbus auto-backup mechanism
 	if(Profile->get_mixbus()) {
-		if (pending) {  //"pending" save means it's a backup, or some other non-user-initiated save;  a good time to make a backup
+		if (ssd == SavePending) {  //"pending" save means it's a backup, or some other non-user-initiated save;  a good time to make a backup
 			// make a serialized safety backup
 			// (will make one periodically but only one per hour is left on disk)
 			// these backup files go into a separated folder
@@ -955,8 +979,7 @@ Session::save_state (string snapshot_name, bool pending, bool switch_to_snapshot
 		}
 	}
 
-	if (!pending && !for_archive) {
-
+	if (ssd == SaveSnapshot || ssd == SaveSnapshotAndSwitch) {
 		save_history (snapshot_name);
 
 		if (mark_as_clean) {
@@ -975,16 +998,16 @@ Session::save_state (string snapshot_name, bool pending, bool switch_to_snapshot
 	}
 #endif
 
-	if (!pending && !for_archive && ! template_only) {
+	if (ssd == SaveSnapshot || ssd == SaveSnapshotAndSwitch) {
 		remove_pending_capture_state ();
 	}
 
-	if (pending) {
+	if (ssd == SavePending) {
 		/* new pending state includes recorded regions. */
 		remove_pending_record_log ();
 	}
 
-	if (!pending && !for_archive && ! template_only) {
+	if (ssd == SaveSnapshot || ssd == SaveSnapshotAndSwitch) {
 		save_misc_port_state ();
 	}
 
@@ -1332,20 +1355,7 @@ Session::get_state () const
 {
 	/* this is not directly called, but required by PBD::Stateful */
 	assert (0);
-	return state (false, NormalSave);
-}
-
-XMLNode&
-Session::get_template ()
-{
-	/* if we don't disable rec-enable, diskstreams
-	   will believe they need to store their capture
-	   sources in their state node.
-	*/
-
-	disable_record (false);
-
-	return state (true, NormalSave);
+	return state (SaveSnapshot, NormalSave);
 }
 
 bool
@@ -1836,8 +1846,12 @@ struct route_id_compare {
 } // anon namespace
 
 XMLNode&
-Session::state (bool save_template, snapshot_t snapshot_type, bool for_archive, bool only_used_assets) const
+Session::state (SessionSaveDisposition ssd, snapshot_t snapshot_type) const
 {
+	bool for_archive      = ssd == ArchiveOnlyUsedAssets || ssd == ArchiveWithAllSources;
+	bool only_used_assets = ssd == ArchiveOnlyUsedAssets;
+	bool save_template    = ssd == SaveAsSession || ssd == SaveTemplate;
+
 	LocaleGuard lg;
 	XMLNode* node = new XMLNode (X_("Session"));
 	XMLNode* child;
@@ -1852,13 +1866,16 @@ Session::state (bool save_template, snapshot_t snapshot_type, bool for_archive, 
 	modified_with = string_compose ("%1 %2", PROGRAM_NAME, revision);
 	child->set_property("modified-with", modified_with);
 
-	/* store configuration settings */
+	if (ssd != SaveTemplate) {
+		node->set_property ("sample-rate", _base_sample_rate);
+		node->set_property ("name", _name);
+	}
 
+	/* store configuration settings */
 	if (!save_template) {
 
 		node->set_property ("uuid", _uuid.to_s());
-		node->set_property ("name", _name);
-		node->set_property ("sample-rate", _base_sample_rate);
+		node->set_property ("session-range-is-free", _session_range_is_free);
 
 		if (!_engine_state) {
 			_engine_state = new XMLNode (X_("EngineState"));
@@ -1919,7 +1936,6 @@ Session::state (bool save_template, snapshot_t snapshot_type, bool for_archive, 
 			child = node->add_child ("Path");
 			child->add_content (p);
 		}
-		node->set_property ("session-range-is-free", _session_range_is_free);
 	}
 
 	/* save the ID counter */
@@ -2730,7 +2746,7 @@ Session::set_state (const XMLNode& node, int version)
 #endif
 
 	if ((child = find_named_node (node, ControlProtocolManager::state_node_name)) != 0) {
-		ControlProtocolManager::instance().set_state (*child, 1 /* here: session-specific state */);
+		ControlProtocolManager::instance().set_state (*child, version);
 	}
 
 	if ((child = find_named_node (node, "Script"))) {
@@ -3615,7 +3631,7 @@ Session::save_template (const string& template_name, const string& description, 
 	XMLNode* root;
 	{
 		PBD::Unwinder<std::string> uw (_template_state_dir, template_dir_path);
-		root = &get_template ();
+		root = &state (SaveTemplate, NormalSave);
 	}
 
 	root->remove_nodes_and_delete (X_("description"));
@@ -6159,7 +6175,7 @@ Session::save_as (SaveAs& saveas)
 
 			{
 				PBD::Unwinder<bool> uw (_no_save_signal, true);
-				save_state ("", false, false, !saveas.include_media);
+				save_state_full ("", saveas.include_media ? SaveSnapshot : SaveAsSession);
 			}
 
 			/* switch back to the way things were */
@@ -6208,7 +6224,7 @@ Session::save_as (SaveAs& saveas)
 				unset_dirty ();
 			}
 
-			save_state ("", false, false, !saveas.include_media);
+			save_state_full ("", saveas.include_media ? SaveSnapshot : SaveAsSession);
 
 			/* the copying above was based on actually discovering files, not just iterating over the sources list.
 			   But if we're going to switch to the new (copied) session, we need to change the paths in the sources also.

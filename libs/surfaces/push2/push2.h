@@ -27,7 +27,6 @@
 
 #if defined COMPILER_MSVC && defined WAF_BUILD
 #define NOMINMAX
-#define _WINSOCKAPI_
 #endif
 
 #include <libusb.h>
@@ -298,7 +297,7 @@ class Push2 : public MIDISurface
 	};
 
   public:
-	Push2 (ARDOUR::Session&);
+	Push2 (ARDOUR::Session&, ARDOUR::CPDeviceIdentifier const &);
 	~Push2 ();
 
 	static bool available ();

@@ -39,6 +39,7 @@
 #include "ardour_ui.h"
 #include "automation_line.h"
 #include "control_point.h"
+#include "control_point_dialog.h"
 #include "edit_note_dialog.h"
 #include "editing_context.h"
 #include "editing_convert.h"
@@ -2093,8 +2094,14 @@ EditingContext::popup_note_context_menu (ArdourCanvas::Item* item, GdkEvent* eve
 	items.push_back(MenuElem(_("Transform..."), sigc::bind(sigc::mem_fun(*this, &EditingContext::transform_regions), mvs)));
 	items.push_back (SeparatorElem());
 	items.push_back(MenuElem(_("Strum Forward"), sigc::bind(sigc::mem_fun(*this, &EditingContext::strum_notes), mvs, true)));
+	if (sel_size < 2) {
+		items.back().set_sensitive (false);
+	}
 	items.push_back(MenuElem(_("Strum Backward"), sigc::bind(sigc::mem_fun(*this, &EditingContext::strum_notes), mvs, false)));
-
+	if (sel_size < 2) {
+		items.back().set_sensitive (false);
+	}
+	
 	_note_context_menu.popup (event->button.button, event->button.time);
 }
 
@@ -2351,6 +2358,58 @@ EditingContext::note_edit_done (int r, EditNoteDialog* d)
 
 	d->done (r);
 	delete d;
+}
+
+void
+EditingContext::edit_control_point (ArdourCanvas::Item* item)
+{
+	ControlPoint* p = reinterpret_cast<ControlPoint *> (item->get_data ("control_point"));
+
+	if (p == 0) {
+		fatal << _("programming error: control point canvas item has no control point object pointer!") << endmsg;
+		abort(); /*NOTREACHED*/
+	}
+
+	std::vector<ControlPoint*> cps;
+
+	for (auto const& cp : selection->points) {
+		if (&cp->line() == &p->line ()) {
+			cps.push_back (cp);
+		}
+	}
+
+	assert (cps.size() > 0);
+
+	ControlPointDialog d (p, cps.size() > 1);
+
+	if (d.run () != RESPONSE_ACCEPT) {
+		return;
+	}
+
+	if (d.all_selected_points ()) {
+		p->line().modify_points_y (cps, d.get_y_fraction ());
+	} else {
+		cps.clear ();
+		cps.push_back (p);
+		p->line().modify_points_y (cps, d.get_y_fraction ());
+	}
+}
+
+void
+EditingContext::remove_control_point (ArdourCanvas::Item* item)
+{
+	if (!can_remove_control_point (item)) {
+		return;
+	}
+
+	ControlPoint* control_point;
+
+	if ((control_point = reinterpret_cast<ControlPoint *> (item->get_data ("control_point"))) == 0) {
+		fatal << _("programming error: control point canvas item has no control point object pointer!") << endmsg;
+		abort(); /*NOTREACHED*/
+	}
+
+	control_point->line().remove_point (*control_point);
 }
 
 PBD::Command*
@@ -2851,11 +2910,6 @@ EditingContext::reset_zoom (samplecnt_t spp)
 	std::pair<timepos_t, timepos_t> ext = max_zoom_extent();
 	samplecnt_t p = (ext.second.samples() - ext.first.samples())  / _track_canvas_width;
 
-	if (spp == 0) {
-		/* less samples than pixels */
-		spp = 1;
-	}
-
 	if (p == 0) {
 		/* Less samples to display than there are pixels, use spp = 1 */
 		p = 1;
@@ -2864,6 +2918,11 @@ EditingContext::reset_zoom (samplecnt_t spp)
 
 	if (spp > max_extents_pp) {
 		spp = max_extents_pp;
+	}
+
+	if (spp == 0) {
+		/* less samples than pixels */
+		spp = 1;
 	}
 
 	if (spp == samples_per_pixel) {
@@ -4249,12 +4308,6 @@ EditingContext::scroll_right_half_page ()
 	} else {
 		reset_x_origin (max_samplepos - current_page_samples());
 	}
-}
-
-Gtk::Menu*
-EditingContext::get_single_region_context_menu ()
-{
-	return nullptr;
 }
 
 void

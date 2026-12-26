@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2016,2023 Robin Gareus <robin@gareus.org>
+ * Copyright (C) 2016-2026 Robin Gareus <robin@gareus.org>
  *
  * This program is free software; you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -50,9 +50,12 @@ LUFSMeter::FilterState::sanitize ()
 	z4 = !isfinite_local (z4) ? 0 : z4;
 }
 
-LUFSMeter::LUFSMeter (double samplerate, uint32_t n_channels)
+LUFSMeter::LUFSMeter (double samplerate, uint32_t n_channels, bool lu_hist)
 	: _samplerate (samplerate)
 	, _n_channels (n_channels)
+	, _integrate (true)
+	, _lu_history (lu_hist)
+	, _rb (_lu_history ? 128 : 4)
 {
 	if (_n_channels > 5 || _n_channels == 0) {
 		throw failed_constructor ();
@@ -69,6 +72,10 @@ LUFSMeter::LUFSMeter (double samplerate, uint32_t n_channels)
 
 	for (uint32_t c = 0; c < 5; ++c) {
 		_z[c] = new float[48];
+	}
+
+	for (int i = -700; i < 50; ++i) {
+		power_table[i] = powf (10.f, i * 0.01f);
 	}
 
 	init ();
@@ -127,6 +134,27 @@ LUFSMeter::init ()
 void
 LUFSMeter::reset ()
 {
+	/* reset value so they are immediatly
+	 * cleared when read from he calling thread.
+	 */
+	_maxloudn_M  = -200;
+	_maxloudn_S  = -200;
+	_integrated  = -200;
+	_range_min   = -200;
+	_range_max   = -200;
+	_momentary_l = -200;
+	_short_l     = -200;
+	_dbtp        = 0;
+	_max_dbtp    = 0;
+
+	/* set flags to reset in sync */
+	_rst_dbtp = true;
+	_rst_lufs = true;
+}
+
+void
+LUFSMeter::clear ()
+{
 	for (uint32_t c = 0; c < _n_channels; ++c) {
 		_fst[c].reset ();
 		memset (_z[c], 0, 48 * sizeof (float));
@@ -134,27 +162,50 @@ LUFSMeter::reset ()
 	_frag_pos = _n_fragment;
 	_frag_pwr = 1e-30f;
 
-	_maxloudn_M = -200;
-	_maxloudn_S = -200;
-	_integrated = -200;
+	_maxloudn_M  = -200;
+	_maxloudn_S  = -200;
+	_integrated  = -200;
+	_range_min   = -200;
+	_range_max   = -200;
+	_momentary_l = -200;
+	_short_l     = -200;
+	_dbtp        = 0;
+	_max_dbtp    = 0;
 
 	_thresh_rel = -70;
 	_block_pwr  = 0.0;
 	_block_cnt  = 0;
+	_lu_s_div   = 0;
 	_pow_idx    = 0;
-	_dbtp       = 0;
-	_max_dbtp   = 0;
-	_rst_dbtp = true;
 
 	memset (_power, 0, 32 * sizeof (float));
 
-	_hist.clear ();
+	_hist_m.clear ();
+	_hist_s.clear ();
+}
+
+void
+LUFSMeter::integrate (bool en)
+{
+	_integrate = en;
+}
+
+bool
+LUFSMeter::integrating () const
+{
+	return _integrate;
 }
 
 void
 LUFSMeter::run (float const** data, uint32_t n_samples)
 {
+	if (_rst_lufs.exchange (false)) {
+		clear ();
+	}
+
 	uint32_t offset = 0;
+
+	const bool integrate = _integrate;
 
 	calc_true_peak (data, n_samples);
 
@@ -187,6 +238,10 @@ LUFSMeter::run (float const** data, uint32_t n_samples)
 			_short_l = loudness_s;
 			_maxloudn_S = std::max<float> (_maxloudn_S, loudness_s);
 
+			if (!integrate) {
+				continue;
+			}
+
 			/* observe 400ms window every 100ms */
 			if (loudness_m > -70.f) {
 				_block_pwr += sum_m;
@@ -196,30 +251,84 @@ LUFSMeter::run (float const** data, uint32_t n_samples)
 			}
 
 			if (loudness_m > -100.f) {
-				_hist[round (loudness_m * 10.f)] += 1;
+				_hist_m[round (loudness_m * 10.f)] += 1;
 			}
 
-			if (_hist.size () == 0) {
-				continue;
-			}
-
-			if (_thresh_rel < (--_hist.end ())->first * 0.1) {
-				int b = _thresh_rel * 10.f;
-				while (_hist.find (b) == _hist.end ()) {
-					++b; // += .1LU
+			if (++_lu_s_div == 5) {
+				/* every 500ms */
+				_lu_s_div = 0;
+				if (loudness_s >= -70.f) {
+					_hist_s[std::min <int> (50, round (loudness_s * 10.f))] += 1;
 				}
-				int    n   = 0;
-				double sum = 0.0;
+			}
 
-				for (auto i = _hist.find (b); i != _hist.end (); ++i) {
+			if (_hist_m.size () > 0) {
+				if (_thresh_rel < (--_hist_m.end ())->first * 0.1) {
+					int b = _thresh_rel * 10.f;
+					while (_hist_m.find (b) == _hist_m.end ()) {
+						++b; // += .1LU
+					}
+					int    n   = 0;
+					double sum = 0.0;
+
+					for (auto i = _hist_m.find (b); i != _hist_m.end (); ++i) {
+						n += i->second;
+						const double s = powf (10.0, (i->first * 0.1 + 0.691) * 0.1);
+						sum += i->second * s;
+					}
+					if (n > 0) {
+						_integrated = -0.691f + 10.f * log10f (sum / n);
+					}
+				}
+			}
+
+			if (_lu_s_div == 0 && _lu_history) {
+				LUHistory lh = {
+					_integrated,
+					loudness_s,
+					loudness_m
+				};
+				/* This may overflow when the UI does not read it */
+				_rb.write (&lh, 1);
+			}
+
+			if (_hist_s.size () > 0 && _lu_s_div == 0) {
+				int   n   = 0;
+				float sum = 0.0;
+				for (auto const& i : _hist_s) {
+					n += i.second;
+					sum += i.second * power_table[i.first];
+				}
+
+				int b = (int)(floorf (100 * log10f (sum / n))) - 200;
+
+				n = 0;
+				for (auto i = _hist_s.lower_bound (b); i != _hist_s.end (); ++i) {
 					n += i->second;
-					const double s = powf (10.0, (i->first * 0.1 + 0.691) * 0.1);
-					sum += i->second * s;
 				}
-				if (n > 0) {
-					_integrated = -0.691f + 10.f * log10f (sum / n);
+
+				float l = .10f * n;
+				float u = .95f * n;
+				float s = 0.0;
+
+				for (auto i = _hist_s.lower_bound (b); i != _hist_s.end (); ++i) {
+					s += i->second;
+					if (s >= l) {
+						_range_min = i->first / 10.f;
+						break;
+					}
+				}
+
+				s = n;
+				for (auto i = _hist_s.rbegin (); i != _hist_s.rend(); ++i) {
+					s -= i->second;
+					if (s <= u) {
+						_range_max = i->first / 10.f;
+						break;
+					}
 				}
 			}
+
 		}
 	}
 }
@@ -291,6 +400,21 @@ LUFSMeter::max_short_term () const
 {
 	return _maxloudn_S;
 }
+
+float
+LUFSMeter::lu_range () const
+{
+	return _range_max - _range_min;
+}
+
+void
+LUFSMeter::lu_range_min_max (float& range_min, float& range_max) const
+{
+	range_min = _range_min;
+	range_max = _range_max;
+}
+
+
 
 float
 LUFSMeter::dbtp ()

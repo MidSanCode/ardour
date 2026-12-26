@@ -238,11 +238,9 @@ UIConfiguration::pre_gui_init ()
 		g_setenv ("ARDOUR_IMAGE_SURFACE", "1", 1);
 	}
 #endif
-#ifdef __APPLE__
-	if (NSGLDisable == get_nsgl_view_mode()) {
-		g_setenv ("ARDOUR_NSGL", "0", 0);
+	if (get_cairo_intermediate_surface()) {
+		g_setenv ("ARDOUR_INTERMEDIATE_SURFACE", "1", 1); // group canvas rendering
 	}
-#endif
 	return 0;
 }
 

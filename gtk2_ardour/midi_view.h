@@ -243,7 +243,7 @@ class MidiView : public virtual sigc::trackable, public LineMerger
 	void select_matching_notes (uint8_t notenum, uint16_t channel_mask, bool add, bool extend);
 	void toggle_matching_notes (uint8_t notenum, uint16_t channel_mask);
 
-	virtual bool select_notes_by_velocity (Temporal::timepos_t const & start, Temporal::timepos_t const & end, int velocity_min, int velocity_max, bool add);
+	virtual bool select_notes_by_velocity (Temporal::timepos_t const & start, Temporal::timepos_t const & end, int velocity_min, int velocity_max, ARDOUR::SelectionOperation op);
 
 	/** Test if a note is within this region's range
 	 *
@@ -706,7 +706,6 @@ class MidiView : public virtual sigc::trackable, public LineMerger
 
 	void color_note (NoteBase*, int channel);
 	virtual bool post_paste (Temporal::timepos_t const & pos, const ::Selection& selection, PasteContext& ctx) { return false; }
-	bool show_context_menu (GdkEventButton*);
 
 	void _duplicate_notes (int times);
 	bool chord_is_selected () const;

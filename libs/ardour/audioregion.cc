@@ -239,6 +239,8 @@ AudioRegion::register_properties ()
 void
 AudioRegion::init ()
 {
+	_waveform_envelope.create_curve ();
+
 	register_properties ();
 
 	suspend_property_changes();
@@ -309,6 +311,8 @@ AudioRegion::AudioRegion (Session& s, timepos_t const &  start, timecnt_t const 
 	, _automatable (s, Temporal::TimeDomainProvider (Temporal::AudioTime))
 	, _fade_in_suspended (0)
 	, _fade_out_suspended (0)
+	, _waveform_envelope (static_cast<Evoral::ControlList> (*envelope()))
+	, _waveform_envelope_enabled (false)
 {
 	init ();
 	assert (_sources.size() == _master_sources.size());
@@ -322,6 +326,8 @@ AudioRegion::AudioRegion (const SourceList& srcs)
 	, _automatable(srcs[0]->session(), Temporal::TimeDomainProvider (Temporal::AudioTime))
 	, _fade_in_suspended (0)
 	, _fade_out_suspended (0)
+	, _waveform_envelope (static_cast<Evoral::ControlList> (*envelope()))
+	, _waveform_envelope_enabled (false)
 {
 	init ();
 	assert (_sources.size() == _master_sources.size());
@@ -337,9 +343,12 @@ AudioRegion::AudioRegion (std::shared_ptr<const AudioRegion> other)
 	, _automatable (other->session(), Temporal::TimeDomainProvider (Temporal::AudioTime))
 	, _fade_in_suspended (0)
 	, _fade_out_suspended (0)
+	, _waveform_envelope (static_cast<Evoral::ControlList> (*envelope()))
+	, _waveform_envelope_enabled (false)
 {
 	/* don't use init here, because we got fade in/out from the other region
 	*/
+	_waveform_envelope.create_curve ();
 	register_properties ();
 	listen_to_my_curves ();
 	connect_to_analysis_changed ();
@@ -366,9 +375,12 @@ AudioRegion::AudioRegion (std::shared_ptr<const AudioRegion> other, timecnt_t co
 	, _automatable (other->session(), Temporal::TimeDomainProvider (Temporal::AudioTime))
 	, _fade_in_suspended (0)
 	, _fade_out_suspended (0)
+	, _waveform_envelope (static_cast<Evoral::ControlList> (*envelope()))
+	, _waveform_envelope_enabled (false)
 {
 	/* don't use init here, because we got fade in/out from the other region
 	*/
+	_waveform_envelope.create_curve ();
 	register_properties ();
 	listen_to_my_curves ();
 	connect_to_analysis_changed ();
@@ -392,8 +404,11 @@ AudioRegion::AudioRegion (std::shared_ptr<const AudioRegion> other, const Source
 	, _automatable (other->session(), Temporal::TimeDomainProvider (Temporal::AudioTime))
 	, _fade_in_suspended (0)
 	, _fade_out_suspended (0)
+	, _waveform_envelope (static_cast<Evoral::ControlList> (*envelope()))
+	, _waveform_envelope_enabled (false)
 {
 	/* make-a-sort-of-copy-with-different-sources constructor (used by audio filter) */
+	_waveform_envelope.create_curve ();
 
 	register_properties ();
 
@@ -418,6 +433,8 @@ AudioRegion::AudioRegion (SourceList& srcs)
 	, _automatable(srcs[0]->session(), Temporal::TimeDomainProvider (Temporal::AudioTime))
 	, _fade_in_suspended (0)
 	, _fade_out_suspended (0)
+	, _waveform_envelope (static_cast<Evoral::ControlList> (*envelope()))
+	, _waveform_envelope_enabled (false)
 {
 	init ();
 
@@ -526,6 +543,24 @@ AudioRegion::set_fade_before_fx (bool yn)
 	}
 }
 
+void
+AudioRegion::move_automation_to_new_start ()
+{
+	if (start() != last_start()) {
+		timepos_t tend (len_as_tpos ());
+		_envelope->shift (timepos_t (0), start().distance (last_start()));
+		_envelope->truncate_end (tend);
+		foreach_plugin ([&](std::weak_ptr<RegionFxPlugin> wfx)
+		{
+			shared_ptr<RegionFxPlugin> rfx = wfx.lock ();
+			if (rfx) {
+				rfx->shift_automation (timepos_t (0), start().distance (last_start()));
+				rfx->truncate_automation_end (tend);
+			}
+		});
+	}
+}
+
 timecnt_t
 AudioRegion::tail () const
 {
@@ -569,6 +604,22 @@ AudioRegion::read_peaks (PeakData *buf, samplecnt_t npeaks, samplecnt_t offset, 
 	}
 
 	return npeaks;
+}
+
+/** @param buf Buffer to put envelope data in.
+ *  @param npoints Number of points to read (ie the number of PeakDatas in buf)
+ *  @param offset Start position, as an offset from the start of this region's source.
+ *  @param cnt Number of samples to read.
+ */
+void
+AudioRegion::read_waveform_envelope (gain_t *buf, samplecnt_t npoints, samplecnt_t offset, samplecnt_t cnt) const
+{
+	PBD::Mutex::Lock wrl (_waveform_lock);
+
+	/* convert offset from the start of region source to offset from the start of the region */
+	offset = offset - start_sample ();
+
+	_waveform_envelope.curve().get_vector (timepos_t (offset), timepos_t (offset + cnt), buf, npoints);
 }
 
 /** @param buf Buffer to write data to (existing data will be overwritten).
@@ -1977,7 +2028,23 @@ AudioRegion::fade_out_changed ()
 void
 AudioRegion::envelope_changed ()
 {
+	if (_waveform_envelope_enabled) {
+		_waveform_envelope.copy_events (static_cast<Evoral::ControlList> (*envelope()));
+		_envelope_timestamp = g_get_monotonic_time ();
+	}
+
 	send_change (PropertyChange (Properties::envelope));
+}
+
+void
+AudioRegion::set_waveform_envelope_enabled (bool state)
+{
+	_waveform_envelope_enabled = state;
+
+	if (_waveform_envelope_enabled) {
+		_waveform_envelope.copy_events (static_cast<Evoral::ControlList> (*envelope()));
+		_envelope_timestamp = g_get_monotonic_time ();
+	}
 }
 
 void
@@ -2054,9 +2121,11 @@ AudioRegion::audio_source (uint32_t n) const
 void
 AudioRegion::clear_transients () // yet unused
 {
-	_user_transients.clear ();
-	_valid_transients = false;
-	send_change (PropertyChange (Properties::valid_transients));
+	_user_transients->clear ();
+
+	PropertyChange pc (Properties::valid_transients);
+	pc.add (Properties::user_transients);
+	send_change (pc);
 }
 
 void
@@ -2067,9 +2136,8 @@ AudioRegion::add_transient (samplepos_t where)
 	}
 	where -= position_sample();
 
-	if (!_valid_transients) {
+	if (_user_transients->empty ()) {
 		_transient_user_start = start_sample();
-		_valid_transients = true;
 	}
 	sampleoffset_t offset = _transient_user_start - start_sample();;
 
@@ -2086,35 +2154,41 @@ AudioRegion::add_transient (samplepos_t where)
 	}
 
 	const samplepos_t p = where - offset;
-	_user_transients.push_back(p);
-	send_change (PropertyChange (Properties::valid_transients));
+	_user_transients->push_back(p);
+
+	PropertyChange pc (Properties::valid_transients);
+	pc.add (Properties::user_transients);
+	send_change (pc);
 }
 
 void
 AudioRegion::update_transient (samplepos_t old_position, samplepos_t new_position)
 {
 	bool changed = false;
+	PropertyChange pc;
 	if (!_onsets.empty ()) {
 		const samplepos_t p = old_position - position_sample();
 		AnalysisFeatureList::iterator x = std::find (_onsets.begin (), _onsets.end (), p);
 		if (x != _transients.end ()) {
 			(*x) = new_position - position_sample();
+			pc.add (Properties::valid_transients);
 			changed = true;
 		}
 	}
 
-	if (_valid_transients) {
+	if (!_user_transients->empty()) {
 		const sampleoffset_t offset = position_sample() + _transient_user_start - start_sample();
 		const samplepos_t p = old_position - offset;
-		AnalysisFeatureList::iterator x = std::find (_user_transients.begin (), _user_transients.end (), p);
+		AnalysisFeatureList::iterator x = std::find (_user_transients->begin (), _user_transients->end (), p);
 		if (x != _transients.end ()) {
 			(*x) = new_position - offset;
+			pc.add (Properties::user_transients);
 			changed = true;
 		}
 	}
 
 	if (changed) {
-		send_change (PropertyChange (Properties::valid_transients));
+		send_change (pc);
 	}
 }
 
@@ -2122,26 +2196,29 @@ void
 AudioRegion::remove_transient (samplepos_t where)
 {
 	bool changed = false;
+	PropertyChange pc;
 	if (!_onsets.empty ()) {
 		const samplepos_t p = where - position_sample();
 		AnalysisFeatureList::iterator i = std::find (_onsets.begin (), _onsets.end (), p);
 		if (i != _onsets.end ()) {
 			_onsets.erase (i);
+			pc.add (Properties::valid_transients);
 			changed = true;
 		}
 	}
 
-	if (_valid_transients) {
+	if (!_user_transients->empty ()) {
 		const samplepos_t p = where - (position_sample() + _transient_user_start - start_sample());
-		AnalysisFeatureList::iterator i = std::find (_user_transients.begin (), _user_transients.end (), p);
-		if (i != _user_transients.end ()) {
-			_user_transients.erase (i);
+		AnalysisFeatureList::iterator i = std::find (_user_transients->begin (), _user_transients->end (), p);
+		if (i != _user_transients->end ()) {
+			_user_transients->erase (i);
+			pc.add (Properties::user_transients);
 			changed = true;
 		}
 	}
 
 	if (changed) {
-		send_change (PropertyChange (Properties::valid_transients));
+		send_change (pc);
 	}
 }
 
@@ -2278,7 +2355,7 @@ AudioRegion::get_transients (AnalysisFeatureList& results)
 		return;
 	}
 
-	Region::merge_features (results, _user_transients, position_sample() + _transient_user_start - start_sample());
+	Region::merge_features (results, *_user_transients.val(), position_sample() + _transient_user_start - start_sample());
 
 	if (!_onsets.empty ()) {
 		// onsets are invalidated when start or length changes

@@ -633,27 +633,8 @@ MidiView::leave_internal()
 }
 
 bool
-MidiView::show_context_menu (GdkEventButton* ev)
-{
-	if (_on_timeline) {
-		/* this is handled at a higher level, so that operations apply
-		 * to all selected regions.
-		 */
-		return false;
-	}
-
-	Gtk::Menu* context_menu = _editing_context.get_single_region_context_menu ();
-	context_menu->popup (ev->button, ev->time);
-	return true;
-}
-
-bool
 MidiView::button_press (GdkEventButton* ev)
 {
-	if (Keyboard::is_context_menu_event (ev)) {
-		return show_context_menu (ev);
-	}
-
 	if (ev->button != 1) {
 		return false;
 	}
@@ -760,6 +741,17 @@ bool
 MidiView::motion (GdkEventMotion* ev)
 {
 	if (!_editing_context.drags()->active() && !_entered_note && _editing_context.current_mouse_mode() == MouseDraw) {
+
+		if (midi_track()->key_enforcement_policy() & NoDraw) {
+			double x = ev->x;
+			double y = ev->y;
+			_note_group->canvas_to_item (x, y);
+			if (!midi_track()->key()->in_key (y_to_note (y))) {
+				remove_ghost_note ();
+				hide_verbose_cursor ();
+				return false;
+			}
+		}
 
 		if (_ghost_note) {
 			update_ghost_note (ev->x, ev->y, ev->state);
@@ -2759,7 +2751,6 @@ MidiView::clear_note_selection ()
 {
 	clear_selection_internal ();
 	end_note_splitting ();
-	unselect_self ();
 }
 
 void
@@ -3086,13 +3077,13 @@ MidiView::update_drag_selection(timepos_t const & start, timepos_t const & end, 
 }
 
 bool
-MidiView::select_notes_by_velocity (timepos_t const & start, timepos_t const & end, int velocity_min, int velocity_max, bool add)
+MidiView::select_notes_by_velocity (timepos_t const & start, timepos_t const & end, int velocity_min, int velocity_max, ARDOUR::SelectionOperation op)
 {
 	if (!_midi_region) {
 		return false;
 	}
 
-    if (!add && !_selection.empty()) {
+    if (op == SelectionSet && !_selection.empty()) {
 		clear_note_selection ();
 	}
 
@@ -3166,10 +3157,6 @@ MidiView::remove_from_selection (NoteBase* ev)
 	ev->hide_velocity ();
 
 	ghost_sync_selection (ev);
-
-	if (_selection.empty()) {
-		unselect_self ();
-	}
 }
 
 void
@@ -4302,7 +4289,9 @@ MidiView::_duplicate_notes (int times)
 		Temporal::Beats lno (_midi_region->source_beats_to_absolute_time (last_note_time + delta).beats());
 		if (lno > _midi_region->end_position().beats()) {
 			apply_note_diff (true, true);
-			_midi_region->playlist()->clear_owned_changes ();
+			if (_midi_region->playlist()) {
+				_midi_region->playlist()->clear_owned_changes ();
+			}
 			_midi_region->trim_end (timepos_t (lno));
 			_editing_context.add_command (new StatefulDiffCommand (_midi_region));
 			_editing_context.commit_reversible_command ();

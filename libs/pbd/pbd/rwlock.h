@@ -67,10 +67,61 @@ public:
 	}
 
 private:
+#ifdef MINGW_NATIVE_TLS
+# define _count count_ref()
+#endif
+	class shared_recursive_mutex : public std::shared_mutex
+	{
+	public:
+		void lock_shared ()
+		{
+			if (_count > 0) {
+				++_count;
+			} else {
+				std::shared_mutex::lock_shared ();
+				_count = 1;
+			}
+		}
+
+		bool try_lock_shared ()
+		{
+			if (_count > 0) {
+				++_count;
+				return true;
+			} else if (std::shared_mutex::try_lock_shared ()) {
+				_count = 1;
+				return true;
+			} else {
+				return false;
+			}
+		}
+
+		void unlock_shared ()
+		{
+			if (_count > 1) {
+				--_count;
+			} else {
+				_count = 0;
+				std::shared_mutex::unlock_shared ();
+			}
+		}
+
+	private:
+#ifdef MINGW_NATIVE_TLS
+# undef _count
+		static thread_local unsigned int _count;
+		inline unsigned int& count_ref () {
+			return _count;
+		}
+#else
+		static thread_local unsigned int _count;
+#endif
+	};
+
 	RWLock (const RWLock&)            = delete;
 	RWLock& operator= (const RWLock&) = delete;
 
-	std::shared_mutex _rw_lock;
+	shared_recursive_mutex _rw_lock;
 };
 
 class LIBPBD_API RWLock::ReaderLock

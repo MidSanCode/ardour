@@ -560,7 +560,8 @@ Editor::nudge_forward (bool next, bool force_playhead)
 		}
 	} else if (!force_playhead && !selection->points.empty()) {
 		bool in_command = false;
-		for (auto const& pt : selection->points) {
+		for (std::list<ControlPoint*>::reverse_iterator i = selection->points.rbegin (); i != selection->points.rend (); ++i) {
+			ControlPoint* pt = *i;
 			std::shared_ptr<ARDOUR::AutomationList> alist = pt->line ().the_list ();
 			AutomationList::iterator m = pt->model ();
 			AutomationList::iterator n = m;
@@ -6496,7 +6497,7 @@ Editor::fade_range ()
 void
 Editor::set_fade_length (bool in)
 {
-	RegionSelection rs = get_regions_from_selection_and_entered ();
+	RegionSelection rs = get_regions_from_selection_and_edit_point ();
 
 	if (rs.empty()) {
 		return;
@@ -6510,24 +6511,21 @@ Editor::set_fade_length (bool in)
 	timecnt_t len;
 	char const * cmd;
 
-	if (pos > rv->region()->last_sample() || pos < rv->region()->first_sample()) {
-		/* edit point is outside the relevant region */
-		return;
-	}
-
 	if (in) {
 		if (pos <= rv->region()->position()) {
-			/* can't do it */
-			return;
+			/* min fade-in length */
+			len = timecnt_t (0);
+		} else {
+			len = rv->region()->position().distance (pos);
 		}
-		len = rv->region()->position().distance (pos);
 		cmd = _("set fade in length");
 	} else {
 		if (pos >= rv->region()->last_sample()) {
-			/* can't do it */
-			return;
+			/* min fade-out length */
+			len = timecnt_t (0);
+		} else {
+			len = pos.distance (rv->region()->nt_last());
 		}
-		len = pos.distance (rv->region()->nt_last());
 		cmd = _("set fade out length");
 	}
 
@@ -7519,7 +7517,9 @@ Editor::place_transient()
 	begin_reversible_command (_("place transient"));
 
 	for (RegionSelection::iterator r = rs.begin(); r != rs.end(); ++r) {
+		(*r)->region()->clear_changes ();
 		(*r)->region()->add_transient (where.samples());
+		_session->add_command(new StatefulDiffCommand ((*r)->region()));
 	}
 
 	commit_reversible_command ();
@@ -7535,8 +7535,12 @@ Editor::remove_transient(ArdourCanvas::Item* item)
 	ArdourCanvas::Line* _line = reinterpret_cast<ArdourCanvas::Line*> (item);
 	assert (_line);
 
-	AudioRegionView* _arv = reinterpret_cast<AudioRegionView*> (item->get_data ("regionview"));
-	_arv->remove_transient (*(float*) _line->get_data ("position"));
+	AudioRegionView* arv = reinterpret_cast<AudioRegionView*> (item->get_data ("regionview"));
+	begin_reversible_command (_("remove transient"));
+	arv->region()->clear_changes ();
+	arv->remove_transient (*(float*) _line->get_data ("position"));
+	_session->add_command(new StatefulDiffCommand (arv->region()));
+	commit_reversible_command ();
 }
 
 void

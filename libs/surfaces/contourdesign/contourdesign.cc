@@ -19,10 +19,6 @@
 
 #include <iostream>
 
-#ifdef COMPILER_MSVC
-#define _WINSOCKAPI_
-#endif
-
 #include <libusb.h>
 
 #include <glibmm.h>
@@ -52,8 +48,8 @@ static const uint16_t ShuttleXpress_id = 0x0020;
 static void LIBUSB_CALL event_callback (struct libusb_transfer* transfer);
 
 
-ContourDesignControlProtocol::ContourDesignControlProtocol (Session& session)
-	: ControlProtocol (session, X_("ContourDesign"))
+ContourDesignControlProtocol::ContourDesignControlProtocol (Session& session, CPDeviceIdentifier const & cpdi)
+	: ControlProtocol (session, cpdi)
 	,  AbstractUI<ContourDesignControlUIRequest> ("contourdesign")
 	, _io_source (0)
 	, _dev_handle (0)
@@ -507,8 +503,8 @@ ContourDesignControlProtocol::setup_default_button_actions ()
 {
  	_button_actions.push_back (make_button_action ("MIDI/panic"));
 	_button_actions.push_back (make_button_action ("Editor/remove-last-capture"));
-	_button_actions.push_back (make_button_action ("Editor/undo"));
-	_button_actions.push_back (make_button_action ("Editor/redo"));
+	_button_actions.push_back (make_button_action ("EditorEditing/undo"));
+	_button_actions.push_back (make_button_action ("EditorEditing/redo"));
 	_button_actions.push_back (make_button_action ("Common/jump-backward-to-mark"));
 	_button_actions.push_back (make_button_action ("Transport/Record"));
 	_button_actions.push_back (make_button_action ("Transport/Stop"));

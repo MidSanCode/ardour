@@ -317,19 +317,12 @@ CueEditor::reposition_and_zoom (samplepos_t pos, double spp)
 	EC_LOCAL_TEMPO_SCOPE;
 
 	pending_visual_change.add (VisualChange::ZoomLevel);
-	pending_visual_change.samples_per_pixel = spp;
+	pending_visual_change.samples_per_pixel = std::max (1.0, spp);
 
 	pending_visual_change.add (VisualChange::TimeOrigin);
 	pending_visual_change.time_origin = pos;
 
 	ensure_visual_change_idle_handler ();
-}
-
-void
-CueEditor::set_mouse_mode (Editing::MouseMode, bool force)
-{
-	EC_LOCAL_TEMPO_SCOPE;
-
 }
 
 void
@@ -628,7 +621,7 @@ CueEditor::solo_button_press (GdkEventButton* ev)
 		return true;
 	}
 
-	_track->solo_control()->set_value (!_track->solo_control()->get_value(), PBD::Controllable::NoGroup);
+	_session->set_control (_track->solo_control(), _track->solo_control()->get_value () ? 0 : 1, PBD::Controllable::NoGroup);
 
 	return true;
 }
@@ -1227,6 +1220,14 @@ CueEditor::mouse_mode_chosen (Editing::MouseMode m)
 		return;
 	}
 
+	if (m != Editing::MouseDraw && m != Editing::MouseContent) {
+		/* restrict possible mouse modes
+		 * XXX: maybe not register all mouse mode radio actions in EditingContext instead ?
+		 */
+		set_mouse_mode (old_mouse_mode);
+		return;
+	}
+
 	/* this should generate a new enter event which will
 	   trigger the appropriate cursor.
 	*/
@@ -1298,7 +1299,7 @@ CueEditor::zoom_to_show (std::pair<Temporal::timepos_t,Temporal::timepos_t> cons
 		return;
 	}
 
-	reposition_and_zoom (z.first.samples(), (samplecnt_t) floor ((max_extents_scale() * ((z.second.samples() - z.first.samples())) / (double) _track_canvas_width)));
+	reposition_and_zoom (z.first.samples(), (samplecnt_t) ceil ((max_extents_scale() * ((z.second.samples() - z.first.samples())) / (double) _track_canvas_width)));
 }
 
 void

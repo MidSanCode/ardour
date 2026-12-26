@@ -289,6 +289,7 @@ CLASSKEYS(ARDOUR::ChanMapping);
 CLASSKEYS(ARDOUR::ControlProtocolInfo);
 CLASSKEYS(ARDOUR::ControlProtocolManager);
 CLASSKEYS(ARDOUR::CoreSelection);
+CLASSKEYS(ARDOUR::CPDeviceIdentifier);
 CLASSKEYS(ARDOUR::DSP::DspShm);
 CLASSKEYS(ARDOUR::DataType);
 CLASSKEYS(ARDOUR::FluidSynth);
@@ -337,6 +338,7 @@ CLASSKEYS(Evoral::ControlEvent);
 CLASSKEYS(std::list<Evoral::ControlEvent*>);
 CLASSKEYS(std::list<ARDOUR::TimelineRange>);
 CLASSKEYS(std::list<ARDOUR::ControlProtocolInfo>);
+CLASSKEYS(std::list<ARDOUR::CPDeviceIdentifier>);
 
 CLASSKEYS(std::vector<Evoral::Parameter>);
 CLASSKEYS(std::vector<ARDOUR::Plugin::PresetRecord>);
@@ -519,7 +521,6 @@ LuaBindings::common (lua_State* L)
 
 		.addFunction ("equivalent_paths", &PBD::equivalent_paths)
 		.addFunction ("exists_and_writable", &PBD::exists_and_writable)
-		.addFunction ("clear_directory", &PBD::clear_directory)
 		.addFunction ("remove_directory", &PBD::remove_directory)
 		.addFunction ("tmp_writable_directory", &PBD::tmp_writable_directory)
 
@@ -1182,6 +1183,9 @@ LuaBindings::common (lua_State* L)
 		.addData ("progress", const_cast<float InterThreadInfo::*>(&InterThreadInfo::progress))
 		.endClass ()
 
+		.deriveClass <AnalysisFeatureList, std::list<samplepos_t>> ("AnalysisFeatureList")
+		.endClass ()
+
 		.beginClass <TimelineRange> ("TimelineRange")
 		.addConstructor <void (*) (Temporal::timepos_t, Temporal::timepos_t, uint32_t)> ()
 		.addFunction ("length", &TimelineRange::length)
@@ -1694,6 +1698,7 @@ LuaBindings::common (lua_State* L)
 		.addFunction ("muted", &Region::muted)
 		.addFunction ("opaque", &Region::opaque)
 		.addFunction ("locked", &Region::locked)
+		.addFunction ("time_domain", &Region::time_domain)
 		.addFunction ("position_locked", &Region::position_locked)
 		.addFunction ("video_locked", &Region::video_locked)
 		.addFunction ("automatic", &Region::automatic)
@@ -1709,18 +1714,23 @@ LuaBindings::common (lua_State* L)
 		.addFunction ("is_compound", &Region::is_compound)
 		.addFunction ("captured_xruns", &Region::captured_xruns)
 
-		.addFunction ("has_transients", &Region::has_transients)
-		.addFunction ("transients", (AnalysisFeatureList (Region::*)())&Region::transients)
-
 		.addFunction ("load_plugin", &Region::load_plugin)
 		.addFunction ("add_plugin", &Region::add_plugin)
 		.addFunction ("remove_plugin", &Region::add_plugin)
 		.addFunction ("nth_plugin", &Region::nth_plugin)
 
+		.addFunction ("has_transients", &Region::has_transients)
+		.addFunction ("transients", (AnalysisFeatureList (Region::*)())&Region::transients)
+		.addFunction ("add_transient", &Region::add_transient)
+		.addFunction ("remove_transient", &Region::remove_transient)
+		.addFunction ("clear_transients", &Region::clear_transients)
+		.addFunction ("update_transient", &Region::update_transient)
+
 		/* editing operations */
 		.addFunction ("set_length", &Region::set_length)
 		.addFunction ("set_start", &Region::set_start)
 		.addFunction ("set_position", &Region::set_position)
+		.addFunction ("set_position_time_domain", &Region::set_position_time_domain)
 		.addFunction ("set_initial_position", &Region::set_initial_position)
 		.addFunction ("nudge_position", &Region::nudge_position)
 		.addFunction ("move_to_natural_position", &Region::move_to_natural_position)
@@ -2312,6 +2322,12 @@ LuaBindings::common (lua_State* L)
 		.beginConstStdList <std::shared_ptr<Route> > ("RouteList")
 		.endClass ()
 
+		.beginStdList <ControlProtocolInfo*> ("CPIList")
+		.endClass ()
+
+		.beginStdList <CPDeviceIdentifier> ("CPDList")
+		.endClass ()
+
 		// StripableList == std::list<std::shared_ptr<Stripable> >
 		.beginConstStdList <std::shared_ptr<Stripable> > ("StripableList")
 		.endClass ()
@@ -2401,6 +2417,9 @@ LuaBindings::common (lua_State* L)
 
 		// typedef std::map<std::string, DPM> PortManager::AudioPortMeters;
 		.beginStdMap <std::string, PortManager::DPM> ("AudioPortMeters")
+		.endClass ()
+
+		.beginStdMap <std::string, std::vector<std::string>> ("ControlProtocolDeviceModels")
 		.endClass ()
 
 		// typedef std::map<std::string, MPM> PortManager::MIDIPortMeters;
@@ -2953,12 +2972,6 @@ LuaBindings::common (lua_State* L)
 		.addConst ("InhibitAlways", ARDOUR::ScreenSaverMode(InhibitAlways))
 		.endNamespace ()
 
-		.beginNamespace ("AppleNSGLViewMode")
-		.addConst ("NSGLHiRes", ARDOUR::AppleNSGLViewMode(NSGLHiRes))
-		.addConst ("NSGLLoRes", ARDOUR::AppleNSGLViewMode(NSGLLoRes))
-		.addConst ("NSGLDisable", ARDOUR::AppleNSGLViewMode(NSGLDisable))
-		.endNamespace ()
-
 		.beginNamespace ("PluginGUIBehavior")
 		.addConst ("PluginGUIHide", ARDOUR::PluginGUIBehavior(PluginGUIHide))
 		.addConst ("PluginGUIDestroyAny", ARDOUR::PluginGUIBehavior(PluginGUIDestroyAny))
@@ -3012,6 +3025,7 @@ LuaBindings::common (lua_State* L)
 		.addConst ("MTC", ARDOUR::SyncSource(MTC))
 		.addConst ("MIDIClock", ARDOUR::SyncSource(MIDIClock))
 		.addConst ("LTC", ARDOUR::SyncSource(LTC))
+		.addConst ("WallClock", ARDOUR::SyncSource(WallClock))
 		.endNamespace ()
 
 		.beginNamespace ("TracksAutoNamingRule")
@@ -3130,10 +3144,16 @@ LuaBindings::common (lua_State* L)
 		.addFunction ("n_vcas", &VCAManager::n_vcas)
 		.endClass()
 
+		.beginClass <CPDeviceIdentifier> ("CPDeviceIdentifier")
+		.addData ("protocol_name", &CPDeviceIdentifier::protocol_name)
+		.addData ("manufacturer", &CPDeviceIdentifier::manufacturer)
+		.addData ("device_name", &CPDeviceIdentifier::device_name)
+		.endClass()
 
 		.beginClass <ControlProtocolInfo> ("ControlProtocolInfo")
 		.addData ("name", &ControlProtocolInfo::name)
 		.addFunction ("active", &ControlProtocolInfo::active)
+		.addFunction ("is_active", &ControlProtocolInfo::is_active)
 		.endClass()
 
 		.beginConstStdList <ControlProtocolInfo*> ("ControlProtocolInfoList")
@@ -3141,13 +3161,18 @@ LuaBindings::common (lua_State* L)
 
 		.beginClass <ControlProtocolManager> ("ControlProtocolManager")
 		.addStaticFunction ("manager", &ControlProtocolManager::instance)
+		.addFunction ("devices", &ControlProtocolManager::devices)
 		.addFunction ("control_protocol_infos", &ControlProtocolManager::control_protocol_infos)
-		.addFunction ("activate", &ControlProtocolManager::activate)
-		.addFunction ("deactivate", &ControlProtocolManager::deactivate)
+		.addFunction ("cpi_by_name", &ControlProtocolManager::cpi_by_name)
+		.addFunction ("activate", &ControlProtocolManager::user_activate)
+		.addFunction ("deactivate", &ControlProtocolManager::user_deactivate)
+		.addFunction ("auto_activate", &ControlProtocolManager::auto_activate)
+		.addFunction ("auto_deactivate", &ControlProtocolManager::auto_deactivate)
 		.endClass()
 
 
 		.deriveClass <RCConfiguration, PBD::Configuration> ("RCConfiguration")
+		.addFunction ("save_state", &RCConfiguration::save_state)
 #undef  CONFIG_VARIABLE
 #undef  CONFIG_VARIABLE_SPECIAL
 #define CONFIG_VARIABLE(Type,var,name,value) \

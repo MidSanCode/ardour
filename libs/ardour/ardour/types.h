@@ -47,10 +47,6 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
-
-#ifndef _WINSOCKAPI_
-#define _WINSOCKAPI_
-#endif
 #endif
 
 #include "temporal/bbt_time.h"
@@ -62,6 +58,7 @@
 
 #include "pbd/id.h"
 #include "pbd/microseconds.h"
+#include "pbd/serializable_list.h"
 
 #include "ardour/chan_count.h"
 #include "ardour/plugin_types.h"
@@ -664,6 +661,7 @@ enum SyncSource {
 	MTC,
 	MIDIClock,
 	LTC,
+	WallClock,
 };
 
 enum TransportRequestSource {
@@ -673,6 +671,7 @@ enum TransportRequestSource {
 	TRS_LTC,
 	TRS_MMC,
 	TRS_UI,
+	TRS_WallClock,
 };
 
 enum TransportRequestType {
@@ -696,7 +695,7 @@ enum SrcQuality {
 	SrcFastest
 };
 
-typedef std::list<samplepos_t> AnalysisFeatureList;
+typedef PBD::SerializableList<samplepos_t> AnalysisFeatureList;
 typedef std::vector<samplepos_t> XrunPositions;
 
 typedef std::list<std::shared_ptr<Route> > RouteList;
@@ -751,12 +750,6 @@ enum PluginGUIBehavior {
 	PluginGUIHide,
 	PluginGUIDestroyAny,
 	PluginGUIDestroyVST,
-};
-
-enum AppleNSGLViewMode {
-	NSGLHiRes,
-	NSGLLoRes,
-	NSGLDisable,
 };
 
 /** A struct used to describe changes to processors in a route.
@@ -1058,6 +1051,9 @@ enum TuningSystem {
 	TwelveTone,
 };
 
+enum SurfaceCallbackType {
+	CreateSession,
+};
 
 } // namespace ARDOUR
 
