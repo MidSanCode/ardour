@@ -39,6 +39,7 @@
 
 #include <jni.h>
 #include <android/log.h>
+#include <glib.h>
 
 #include <cstdlib>
 #include <string>
@@ -64,10 +65,30 @@ jstring_to_string (JNIEnv* env, jstring s)
 	if (!s) {
 		return std::string ();
 	}
-	const char* c = env->GetStringUTFChars (s, 0);
-	std::string r (c ? c : "");
-	env->ReleaseStringUTFChars (s, c);
-	return r;
+	/* JNI's UTF helpers use modified UTF-8; JSON and Lua use standard UTF-8. */
+	const jchar* chars = env->GetStringChars (s, 0);
+	if (!chars) {
+		return std::string ();
+	}
+	glong length = 0;
+	gchar* utf8 = g_utf16_to_utf8 (chars, env->GetStringLength (s), 0, &length, 0);
+	env->ReleaseStringChars (s, chars);
+	std::string result (utf8 ? utf8 : "", utf8 ? length : 0);
+	g_free (utf8);
+	return result;
+}
+
+static jstring
+string_to_jstring (JNIEnv* env, std::string const& s)
+{
+	glong length = 0;
+	gunichar2* chars = g_utf8_to_utf16 (s.data (), s.size (), 0, &length, 0);
+	if (!chars) {
+		return env->NewStringUTF ("{\"ok\":false,\"error\":\"invalid UTF-8 in engine response\"}");
+	}
+	jstring result = env->NewString (chars, length);
+	g_free (chars);
+	return result;
 }
 
 static void
@@ -94,7 +115,7 @@ Java_org_ardour_ardour_NativeEngine_nativeInfo (JNIEnv* env, jobject /* self */)
 	json += std::string ("\"engine_running\":") + (ArdourBridge::engine_running () ? "true" : "false");
 	json += "}";
 
-	return env->NewStringUTF (json.c_str ());
+	return string_to_jstring (env, json);
 }
 
 extern "C" JNIEXPORT jstring JNICALL
@@ -130,7 +151,7 @@ Java_org_ardour_ardour_NativeEngine_nativeDevices (JNIEnv* env, jobject /* self 
 	}
 
 	json += "]";
-	return env->NewStringUTF (json.c_str ());
+	return string_to_jstring (env, json);
 }
 
 extern "C" JNIEXPORT jstring JNICALL
@@ -150,7 +171,7 @@ Java_org_ardour_ardour_NativeEngine_nativeInit (JNIEnv* env, jobject /* self */,
 	 * emulator or device without a usable audio output.
 	 */
 	std::string reply = ArdourBridge::init (paths, "AAudio", "None (Dummy)");
-	return env->NewStringUTF (reply.c_str ());
+	return string_to_jstring (env, reply);
 }
 
 extern "C" JNIEXPORT jstring JNICALL
@@ -158,12 +179,12 @@ Java_org_ardour_ardour_NativeEngine_nativeCall (JNIEnv* env, jobject /* self */,
                                                 jstring method, jstring params)
 {
 	std::string reply = ArdourBridge::call (jstring_to_string (env, method), jstring_to_string (env, params));
-	return env->NewStringUTF (reply.c_str ());
+	return string_to_jstring (env, reply);
 }
 
 extern "C" JNIEXPORT jstring JNICALL
 Java_org_ardour_ardour_NativeEngine_nativeShutdown (JNIEnv* env, jobject /* self */)
 {
 	std::string reply = ArdourBridge::shutdown ();
-	return env->NewStringUTF (reply.c_str ());
+	return string_to_jstring (env, reply);
 }

@@ -21,7 +21,9 @@ import android.webkit.JavascriptInterface
 class EngineBridge(
     private val host: EngineHost,
     private val picker: (Int) -> Unit,
-    private val saver: (Int, String, String) -> Unit
+    private val saver: (Int, String, String) -> Unit,
+    private val luaPicker: (Int) -> Unit,
+    private val luaSaver: (Int, String, String) -> Unit
 ) {
 
     @JavascriptInterface
@@ -35,4 +37,10 @@ class EngineBridge(
 
     @JavascriptInterface
     fun saveFile(id: Int, path: String, name: String) = saver(id, path, name)
+
+    @JavascriptInterface
+    fun pickLuaFile(id: Int) = luaPicker(id)
+
+    @JavascriptInterface
+    fun saveLuaFile(id: Int, name: String, source: String) = luaSaver(id, name, source)
 }

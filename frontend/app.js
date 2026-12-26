@@ -108,6 +108,9 @@
     }
     $('current').textContent = state.session ? state.session.name : 'no session';
     var haveSession = !!state.session;
+    ['lua-session-open', 'lua-editor-open'].forEach(function (id) {
+      $(id).hidden = !st.lua_scripts || st.initialized === false;
+    });
     ['save', 'close', 'save-as', 'save-template', 'play', 'stop', 'home', 'record'].forEach(function (id) { $(id).disabled = !haveSession; });
     document.querySelectorAll('#tabs button[data-view="editor"], #tabs button[data-view="mixer"]').forEach(function (b) {
       b.disabled = !haveSession;
@@ -194,8 +197,12 @@
 
   function showView(name) {
     state.view = name;
+    closeToolGroups();
     document.querySelectorAll('#tabs button').forEach(function (b) {
-      b.classList.toggle('active', b.dataset.view === name);
+      var current = b.dataset.view === name;
+      b.classList.toggle('active', current);
+      if (current) b.setAttribute('aria-current', 'page');
+      else b.removeAttribute('aria-current');
     });
     document.querySelectorAll('.view').forEach(function (v) {
       v.classList.toggle('active', v.id === 'view-' + name);
@@ -212,6 +219,24 @@
        * rather than polling it behind the other views */
       if (b.dataset.view === 'session') refreshSessions();
     };
+  });
+
+  var toolGroups = document.querySelectorAll('.tool-group');
+  function closeToolGroups(except) {
+    if (!toolGroups) return;
+    toolGroups.forEach(function (g) { if (g !== except) g.open = false; });
+  }
+  toolGroups.forEach(function (g) {
+    g.querySelector('summary').addEventListener('click', function () { closeToolGroups(g); });
+  });
+  document.addEventListener('pointerdown', function (e) {
+    if (!e.target.closest('.tool-group')) closeToolGroups();
+  });
+  document.addEventListener('keydown', function (e) {
+    if (e.key !== 'Escape') return;
+    if (state.overlay) { closeOverlay(); return; }
+    var g = document.querySelector('.tool-group[open]');
+    if (g) { g.open = false; g.querySelector('summary').focus(); }
   });
 
   function refreshAll() {
@@ -562,6 +587,7 @@
     state.recordEnabled = !!t.record_enabled;
     $('record').classList.toggle('armed', !!t.record_enabled && !t.recording);
     $('record').classList.toggle('recording', !!t.recording);
+    $('record').setAttribute('aria-pressed', String(!!t.record_enabled));
     state.rolling = t.rolling;
     state.position = t.position;
     $('clock').textContent = formatClock(t.seconds);
@@ -849,6 +875,7 @@
     var box = $('keyboard');
     box.hidden = !state.keyboard;
     $('keys-toggle').classList.toggle('on', state.keyboard);
+    $('keys-toggle').setAttribute('aria-pressed', String(state.keyboard));
     if (!state.keyboard) return;
     box.innerHTML = '';
     var bar = el('div', 'kb-bar');
@@ -1129,6 +1156,7 @@
 
   function updateRegionTools() {
     var found = state.selectedRegion ? findRegion(state.selectedRegion) : null;
+    $('region-context').textContent = found ? found.region.name : 'No region selected';
     $('split').disabled = !found;
     $('delete-region').disabled = !found;
     $('mute-region').disabled = !found;
@@ -1149,6 +1177,8 @@
       : { name: $('track-name').value.trim() || 'Audio', channels: Number($('track-channels').value) };
     call('tracks.add', params).then(checked).then(function (r) {
       state.selectedTrack = r.id;
+      $('track-name').value = '';
+      closeToolGroups();
       return refreshAll();
     }).catch(ignore);
   };
@@ -1160,7 +1190,7 @@
   $('midi-region').onclick = function () {
     if (!state.selectedTrack) return;
     call('regions.midi', { track: state.selectedTrack, position: state.position, beats: 8 })
-      .then(checked).then(function (r) { state.selectedRegion = r.region.id; return refreshTimeline(); }).catch(ignore);
+      .then(checked).then(function (r) { closeToolGroups(); state.selectedRegion = r.region.id; return refreshTimeline(); }).catch(ignore);
   };
 
   $('edit-notes').onclick = function () { if (state.selectedRegion) openRoll(state.selectedRegion); };
@@ -1168,7 +1198,7 @@
   $('tone').onclick = function () {
     if (!state.selectedTrack) return;
     call('regions.tone', { track: state.selectedTrack, position: state.position, seconds: 2, frequency: 440 })
-      .then(checked).then(function (r) { state.selectedRegion = r.region.id; return refreshTimeline(); }).catch(ignore);
+      .then(checked).then(function (r) { closeToolGroups(); state.selectedRegion = r.region.id; return refreshTimeline(); }).catch(ignore);
   };
 
   $('import').onclick = function () {
@@ -1178,6 +1208,7 @@
       if (!path) return;
       message('importing…');
       return call('regions.import', { track: track, path: path, position: at }).then(checked).then(function (r) {
+        closeToolGroups();
         state.selectedRegion = r.region.id;
         if (r.warning) message(r.warning);
         return refreshTimeline();
@@ -1547,22 +1578,40 @@
   /* --------------------------------------------------------------- overlay */
 
   function openOverlay(o, title) {
+    o.opener = document.activeElement;
+    closeToolGroups();
     state.overlay = o;
     $('overlay-title').textContent = title;
     $('overlay-tools').innerHTML = '';
     $('overlay-body').innerHTML = '';
     $('overlay').hidden = false;
+    $('overlay-close').focus();
   }
 
   function closeOverlay() {
     var was = state.overlay;
+    if (was && was.canClose && !was.canClose()) return;
     state.overlay = null;
     $('overlay').hidden = true;
     $('overlay-body').innerHTML = '';
     if (was && was.kind === 'roll') { delete state.notes[was.region]; refreshTimeline(); }
-    if (was && was.kind !== 'roll') refreshStrips();
+    if (was && (was.kind === 'plugin' || was.kind === 'plugins')) refreshStrips();
+    if (was && was.onClose) was.onClose();
+    if (was && was.opener && was.opener.getClientRects().length) was.opener.focus();
   }
   $('overlay-close').onclick = closeOverlay;
+
+  function openLua() {
+    var o = { kind: 'lua' };
+    openOverlay(o, 'Lua scripts');
+    var root = el('div', 'lua-panel');
+    $('overlay-body').appendChild(root);
+    var panel = window.ArdourLuaPanel.mount(root, { close: closeOverlay });
+    o.canClose = panel.canClose;
+  }
+
+  $('lua-session-open').onclick = openLua;
+  $('lua-editor-open').onclick = openLua;
 
   function tool(label, fn, title) {
     var b = el('button', '', label);
@@ -1885,9 +1934,11 @@
       if (document.activeElement !== $('meter-beats')) $('meter-beats').value = String(r.beats_per_bar);
       if (document.activeElement !== $('meter-unit')) $('meter-unit').value = String(r.beat_unit);
       $('click').classList.toggle('on', !!r.click);
+      $('click').setAttribute('aria-pressed', String(!!r.click));
       $('loop-toggle').disabled = !r.loop;
       $('loop-clear').disabled = !r.loop;
       $('loop-toggle').classList.toggle('on', !!(r.loop && r.loop.enabled));
+      $('loop-toggle').setAttribute('aria-pressed', String(!!(r.loop && r.loop.enabled)));
       renderLoopRange();
       return refreshMarkers();
     }).catch(ignore);

@@ -1048,6 +1048,13 @@ jobs:
         with:
           fetch-depth: 0
 
+      - name: Smoke-test the mobile Lua panel
+        run: |
+          node --check frontend/app.js
+          node --check frontend/bridge.js
+          node --check frontend/lua-panel.js
+          node frontend/lua-panel.test.cjs
+
       - name: Install the NDK
         run: |
           set -eux
@@ -1388,6 +1395,11 @@ jobs:
             echo "--- ARDOUR_SESSIONS line ---"
             grep 'ARDOUR_SESSIONS' logcat.txt
             grep -E 'ARDOUR_SESSIONS bytes=[0-9]+ template=[^ ]+ copy=[^ ]+ rename=[^ ]+ refused=3' logcat.txt
+
+            # --- isolated Lua snippet library -------------------------------------
+            echo "--- ARDOUR_LUA line ---"
+            grep 'ARDOUR_LUA' logcat.txt
+            grep -q 'ARDOUR_LUA library=pass console=pass unicode=pass sandbox=pass budget=pass' logcat.txt
 
       - name: Upload the log
         if: always()

@@ -746,6 +746,43 @@ object SmokeTest {
         return reply
     }
 
+    private fun checkLua(host: EngineHost) {
+        val library = call(host, "lua.list")
+        if (!library.getJSONObject("capabilities").getBoolean("run")) fail("Lua console is unavailable")
+        val name = "smoke-" + System.currentTimeMillis()
+        val text = "-- 测试 🎚️\nprint('lua-smoke', 6 * 7, '🎚️')\n"
+        val id = call(host, "lua.save", JSONObject().put("name", name).put("source", text)).getString("id")
+        val script = JSONObject().put("id", id)
+        try {
+            val entries = call(host, "lua.list").getJSONArray("scripts")
+            if ((0 until entries.length()).none { entries.getJSONObject(it).optString("id") == id }) {
+                fail("saved Lua script was not listed")
+            }
+            if (call(host, "lua.get", script).getString("source") != text) fail("Lua source did not round-trip")
+            val output = call(host, "lua.run", script).getString("output")
+            if (!output.contains("lua-smoke") || !output.contains("42") || !output.contains("🎚️")) {
+                fail("unexpected Lua output or Unicode round-trip: $output")
+            }
+            val escapedPair = "{\"source\":\"print('" + '\\' + "uD83D" + '\\' + "uDE0A')\"}"
+            val escapedOutput = JSONObject(host.call("lua.run", escapedPair))
+            if (!escapedOutput.optBoolean("ok") || escapedOutput.optString("output") != "😊") {
+                fail("escaped Unicode surrogate pair did not round-trip: $escapedOutput")
+            }
+            val sandbox = call(host, "lua.run", JSONObject().put("source",
+                "print(tostring(os), tostring(io), tostring(package), tostring(debug), tostring(load))"))
+            if (!sandbox.getString("output").contains("nil")) fail("unsafe Lua globals were exposed")
+            val loop = JSONObject(host.call("lua.run", JSONObject().put("source", "while true do end").toString()))
+            if (loop.optBoolean("ok", true) || !loop.optString("error").contains("instruction budget")) {
+                fail("Lua instruction limit did not stop an infinite loop: $loop")
+            }
+            refused(host, "lua.get", JSONObject().put("id", "../$id"))
+        } finally {
+            call(host, "lua.delete", script)
+        }
+        refused(host, "lua.get", script)
+        Log.i(TAG, "ARDOUR_LUA library=pass console=pass unicode=pass sandbox=pass budget=pass")
+    }
+
     /**
      * The block size.  The engine has to report the sizes its backend offers,
      * take a new one by stopping and starting itself, and come back with the
@@ -808,6 +845,8 @@ object SmokeTest {
         if (!status.optBoolean("running")) throw IllegalStateException("the engine is not running")
         Log.i(TAG, "backend ${status.optString("backend")} at ${status.optInt("sample_rate")} Hz")
 
+        if (!status.optBoolean("lua_scripts")) fail("Android engine did not advertise Lua scripts")
+        checkLua(host)
         checkBufferSize(host)
 
         val name = "smoke-" + System.currentTimeMillis()

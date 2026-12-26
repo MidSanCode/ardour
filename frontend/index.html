@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1, user-scalable=no">
+<meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Ardour</title>
 <link rel="stylesheet" href="style.css">
 </head>
@@ -13,17 +13,16 @@
   <span id="engine" class="badge">engine: starting&hellip;</span>
 </header>
 
-<div id="transport" class="bar">
-  <button id="home" disabled title="Go to start">&#9198;</button>
-  <button id="play" disabled>&#9654;</button>
-  <button id="stop" disabled>&#9632;</button>
-  <button id="record" disabled title="Arm the session for recording">&#9679;</button>
-  <span id="clock">00:00:00.000</span>
-  <span id="bbt" class="badge">1|1</span>
+<div id="transport" class="bar" aria-label="Transport">
+  <button id="home" disabled title="Go to start" aria-label="Go to start"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 3h2v10H4zm8 0v10L6 8z"/></svg></button>
+  <button id="play" disabled title="Play" aria-label="Play"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M5 3v10l8-5z"/></svg></button>
+  <button id="stop" disabled title="Stop" aria-label="Stop"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 4h8v8H4z"/></svg></button>
+  <button id="record" disabled title="Arm the session for recording" aria-label="Arm the session for recording" aria-pressed="false"><svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="5"/></svg></button>
+  <div class="transport-readout"><span id="clock">00:00:00.000</span><span id="bbt" class="badge">1|1</span></div>
 </div>
 
-<nav id="tabs">
-  <button data-view="session" class="active">Session</button>
+<nav id="tabs" aria-label="Workspace">
+  <button data-view="session" class="active" aria-current="page">Session</button>
   <button data-view="editor" disabled>Editor</button>
   <button data-view="mixer" disabled>Mixer</button>
 </nav>
@@ -43,6 +42,7 @@
     <button id="close" disabled>Close</button>
     <button id="save-as" disabled title="Write a copy under another name">Save a copy</button>
     <button id="save-template" disabled title="Keep this session's tracks and routing as a template">Save as template</button>
+    <button id="lua-session-open" hidden>Lua scripts</button>
   </div>
   <form id="save-as-form" hidden>
     <input id="save-as-name" placeholder="name for the copy" autocomplete="off" required>
@@ -72,48 +72,67 @@
 </section>
 
 <section id="view-editor" class="view">
-  <div class="bar wrap">
-    <form id="add-track">
-      <select id="track-kind">
-        <option value="audio">Audio</option>
-        <option value="midi">MIDI</option>
-      </select>
-      <input id="track-name" placeholder="track name" autocomplete="off">
-      <select id="track-channels">
-        <option value="1">mono</option>
-        <option value="2">stereo</option>
-      </select>
-      <button type="submit">+ Track</button>
-    </form>
-  </div>
-  <div class="bar wrap" id="region-tools">
-    <button id="undo" disabled title="Undo">&#8630;</button>
-    <button id="redo" disabled title="Redo">&#8631;</button>
-    <button id="import" title="Import a sound file onto the selected track at the playhead">Import</button>
-    <button id="tone" title="Insert a test tone on the selected track at the playhead">+ Tone</button>
-    <button id="midi-region" title="Create an empty MIDI region on the selected track at the playhead">+ MIDI</button>
-    <button id="edit-notes" disabled title="Edit the notes of the selected MIDI region">Notes</button>
-    <button id="keys-toggle" title="Show the on-screen MIDI keyboard">Keys</button>
-    <button id="split" disabled>Split</button>
-    <button id="mute-region" disabled>Mute</button>
-    <button id="delete-region" disabled>Delete</button>
-    <span class="spacer"></span>
-    <button id="zoom-out" title="Zoom out">&minus;</button>
-    <button id="zoom-in" title="Zoom in">+</button>
-  </div>
-  <div class="bar wrap" id="musical-bar">
-    <label class="field" title="Tempo, in beats per minute">&#9833;
-      <input id="bpm" type="number" min="20" max="300" step="0.1" value="120">
-    </label>
-    <label class="field" title="Time signature">
-      <select id="meter-beats"></select><span class="slash">/</span><select id="meter-unit"></select>
-    </label>
-    <button id="click" title="Metronome">Click</button>
-    <button id="loop-toggle" title="Play the marked range over and over">Loop</button>
-    <button id="loop-from-region" title="Make the selected region the loop">Loop sel</button>
-    <button id="loop-clear" title="Remove the loop">No loop</button>
-    <button id="add-mark" title="Put a marker at the playhead">+ Mark</button>
-    <button id="del-mark" disabled title="Delete the selected marker">&#10005; Mark</button>
+  <div id="editor-toolbar" aria-label="Editor tools">
+    <div class="history-tools">
+      <button id="undo" disabled title="Undo" aria-label="Undo"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="m6 3-4 4 4 4M2 7h8a4 4 0 0 1 4 4"/></svg></button>
+      <button id="redo" disabled title="Redo" aria-label="Redo"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="m10 3 4 4-4 4m4-4H6a4 4 0 0 0-4 4"/></svg></button>
+    </div>
+    <details class="tool-group">
+      <summary>Add</summary>
+      <div class="tool-panel">
+        <h2>New track</h2>
+        <form id="add-track">
+          <select id="track-kind" aria-label="Track type"><option value="audio">Audio</option><option value="midi">MIDI</option></select>
+          <input id="track-name" placeholder="Track name" aria-label="Track name" autocomplete="off">
+          <select id="track-channels" aria-label="Audio channels"><option value="1">Mono</option><option value="2">Stereo</option></select>
+          <button type="submit">Add track</button>
+        </form>
+        <h2>Insert at playhead</h2>
+        <div class="row">
+          <button id="import">Import audio</button>
+          <button id="midi-region">MIDI region</button>
+          <button id="tone">Test tone</button>
+        </div>
+      </div>
+    </details>
+    <details class="tool-group">
+      <summary>Edit</summary>
+      <div class="tool-panel" id="region-tools">
+        <h2 id="region-context">No region selected</h2>
+        <div class="row">
+          <button id="split" disabled>Split at playhead</button>
+          <button id="mute-region" disabled>Mute</button>
+          <button id="delete-region" disabled>Delete</button>
+          <button id="edit-notes" disabled>Piano roll</button>
+        </div>
+        <h2>Tools</h2>
+        <div class="row">
+          <button id="keys-toggle" aria-pressed="false">MIDI keyboard</button>
+          <button id="lua-editor-open" hidden>Lua scripts</button>
+        </div>
+      </div>
+    </details>
+    <details class="tool-group">
+      <summary>Timeline</summary>
+      <div class="tool-panel" id="musical-bar">
+        <h2>Zoom and tempo</h2>
+        <div class="row">
+          <button id="zoom-out" title="Zoom out" aria-label="Zoom out">&minus;</button>
+          <button id="zoom-in" title="Zoom in" aria-label="Zoom in">+</button>
+          <label class="field">BPM <input id="bpm" type="number" min="20" max="300" step="0.1" value="120"></label>
+          <label class="field"><select id="meter-beats" aria-label="Beats per bar"></select><span class="slash">/</span><select id="meter-unit" aria-label="Beat note value"></select></label>
+        </div>
+        <h2>Click, loop and markers</h2>
+        <div class="row">
+          <button id="click" aria-pressed="false">Click</button>
+          <button id="loop-toggle" aria-pressed="false">Loop</button>
+          <button id="loop-from-region">Loop selection</button>
+          <button id="loop-clear">Clear loop</button>
+          <button id="add-mark">Add marker</button>
+          <button id="del-mark" disabled>Delete marker</button>
+        </div>
+      </div>
+    </details>
   </div>
   <div id="timeline">
     <div id="track-heads"></div>
@@ -127,7 +146,7 @@
     </div>
   </div>
   <div id="keyboard" hidden></div>
-  <p class="hint">Tap a lane to move the playhead, tap a region to select it, drag it to move it (onto another track too). On a selected region, drag its side edges to trim and its top corners to set fades. Notes opens a MIDI region in the piano roll. A on a track shows its automation: tap the lane to add a point, tap a point to remove it. Keys plays the selected MIDI track (and records when it is armed).</p>
+  <p class="hint editor-hint">Tap a lane to move the playhead, or select a region to move, trim, or fade it. Edit opens the piano roll and MIDI keyboard. A shows a track’s automation.</p>
 </section>
 
 <section id="view-mixer" class="view">
@@ -142,12 +161,12 @@
 </main>
 
 <div id="overlay" class="overlay" hidden>
-  <div class="panel">
+  <div class="panel" role="dialog" aria-modal="true" aria-labelledby="overlay-title">
     <div class="panel-head">
       <strong id="overlay-title"></strong>
       <span class="spacer"></span>
       <span id="overlay-tools"></span>
-      <button id="overlay-close" title="Close">&#10005;</button>
+      <button id="overlay-close" aria-label="Close panel" title="Close panel">&#10005;</button>
     </div>
     <div id="overlay-body"></div>
   </div>
@@ -156,6 +175,7 @@
 <p id="message" role="status"></p>
 
 <script src="bridge.js"></script>
+<script src="lua-panel.js"></script>
 <script src="app.js"></script>
 </body>
 </html>

@@ -108,6 +108,57 @@
     return host() === 'android' && typeof window.ArdourNative.saveFile === 'function';
   }
 
+  /* Lua TEXT is deliberately a separate SAF-only API: it never accepts a
+   * filesystem path and the host never executes imported content. */
+  var luaPicks = {};
+  var luaSaves = {};
+  function canPickLuaFiles() {
+    return host() === 'android' && typeof window.ArdourNative.pickLuaFile === 'function';
+  }
+
+  function pickLuaFile() {
+    if (!canPickLuaFiles()) return Promise.resolve(null);
+    return new Promise(function (resolve) {
+      var id = nextId++;
+      luaPicks[id] = resolve;
+      try { window.ArdourNative.pickLuaFile(id); }
+      catch (e) { delete luaPicks[id]; resolve({ error: 'Unable to open the Lua file picker.' }); }
+    });
+  }
+
+  function luaPicked(id, name, source, error) {
+    var resolve = luaPicks[id];
+    if (resolve) {
+      delete luaPicks[id];
+      resolve(error ? { error: error } : (name == null || source == null ? null : { name: name, source: source }));
+    }
+  }
+
+  function canSaveLuaFiles() {
+    return host() === 'android' && typeof window.ArdourNative.saveLuaFile === 'function';
+  }
+
+  function saveLuaFile(name, source) {
+    if (!canSaveLuaFiles()) return Promise.resolve(null);
+    if (typeof name !== 'string' || typeof source !== 'string') return Promise.resolve(null);
+    return new Promise(function (resolve) {
+      var id = nextId++;
+      luaSaves[id] = resolve;
+      try { window.ArdourNative.saveLuaFile(id, name, source); }
+      catch (e) { delete luaSaves[id]; resolve({ error: 'Unable to open the Lua save picker.' }); }
+    });
+  }
+
+  function luaSaved(id, where, error) {
+    var resolve = luaSaves[id];
+    if (resolve) {
+      delete luaSaves[id];
+      resolve(error ? { error: error } : (where || null));
+    }
+  }
+
   window.ArdourBridge = { call: call, reply: reply, host: host, pickFile: pickFile, picked: picked, canPickFiles: canPickFiles,
-    saveFile: saveFile, saved: saved, canSaveFiles: canSaveFiles };
+    saveFile: saveFile, saved: saved, canSaveFiles: canSaveFiles,
+    canPickLuaFiles: canPickLuaFiles, pickLuaFile: pickLuaFile, luaPicked: luaPicked,
+    canSaveLuaFiles: canSaveLuaFiles, saveLuaFile: saveLuaFile, luaSaved: luaSaved };
 })();

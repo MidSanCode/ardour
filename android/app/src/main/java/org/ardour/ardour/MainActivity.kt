@@ -17,6 +17,9 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import org.json.JSONObject
 import java.io.File
+import java.nio.ByteBuffer
+import java.nio.charset.CodingErrorAction
+import java.nio.charset.StandardCharsets
 
 /**
  * The Ardour Android UI: the shared JavaScript frontend (frontend/ at the top
@@ -29,6 +32,23 @@ class MainActivity : AppCompatActivity() {
     private var pendingPick = 0
     private var pendingSave = 0
     private var saving: String? = null
+    private var pickerBusy = false
+    private var pendingLuaPick = 0
+    private var pendingLuaSave = 0
+    private var luaSavingSource: String? = null
+
+    private companion object { const val MAX_LUA_BYTES = 256 * 1024 }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        outState.putBoolean("pickerBusy", pickerBusy)
+        outState.putInt("pendingPick", pendingPick)
+        outState.putInt("pendingSave", pendingSave)
+        outState.putString("saving", saving)
+        outState.putInt("pendingLuaPick", pendingLuaPick)
+        outState.putInt("pendingLuaSave", pendingLuaSave)
+        outState.putString("luaSavingSource", luaSavingSource)
+        super.onSaveInstanceState(outState)
+    }
 
     /* a sound file chosen by the user is copied into the cache, where the
      * engine can open it by path, and the path is handed to the page */
@@ -36,7 +56,7 @@ class MainActivity : AppCompatActivity() {
         val id = pendingPick
         Thread {
             val path = uri?.let { copyToCache(it) }
-            runOnUiThread { answerPick(id, path) }
+            runOnUiThread { pickerBusy = false; answerPick(id, path) }
         }.start()
     }
 
@@ -49,7 +69,34 @@ class MainActivity : AppCompatActivity() {
         saving = null
         Thread {
             val where = if (uri != null && source != null && copyToDocument(source, uri)) uri.toString() else null
-            runOnUiThread { answerSave(id, where) }
+            runOnUiThread { pickerBusy = false; answerSave(id, where) }
+        }.start()
+    }
+
+    /* Lua import/export use SAF only: no caller-supplied filesystem paths. */
+    private val openLua = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        val id = pendingLuaPick
+        Thread {
+            val result = uri?.let { readLuaDocument(it) }
+            runOnUiThread {
+                pickerBusy = false
+                if (uri == null) answerLuaPick(id, null, null, null)
+                else if (result == null) answerLuaPick(id, null, null, "Unable to read a valid Lua file (maximum 256 KiB UTF-8).")
+                else answerLuaPick(id, result.first, result.second, null)
+            }
+        }.start()
+    }
+
+    private val createLua = registerForActivityResult(ActivityResultContracts.CreateDocument("text/plain")) { uri ->
+        val id = pendingLuaSave
+        val source = luaSavingSource
+        luaSavingSource = null
+        Thread {
+            val where = if (uri != null && source != null && writeLuaDocument(uri, source)) uri.toString() else null
+            runOnUiThread {
+                pickerBusy = false
+                answerLuaSave(id, where, if (uri != null && where == null) "Unable to write the Lua document." else null)
+            }
         }.start()
     }
 
@@ -63,14 +110,27 @@ class MainActivity : AppCompatActivity() {
         webView?.evaluateJavascript("window.ArdourBridge && ArdourBridge.saved($id, $arg)", null)
     }
 
-    private fun displayName(uri: Uri): String {
+    private fun answerLuaPick(id: Int, name: String?, source: String?, error: String?) {
+        val nameArg = name?.let { JSONObject.quote(it) } ?: "null"
+        val sourceArg = source?.let { JSONObject.quote(it) } ?: "null"
+        val errorArg = error?.let { JSONObject.quote(it) } ?: "null"
+        webView?.evaluateJavascript("window.ArdourBridge && ArdourBridge.luaPicked($id,$nameArg,$sourceArg,$errorArg)", null)
+    }
+
+    private fun answerLuaSave(id: Int, where: String?, error: String? = null) {
+        val arg = where?.let { JSONObject.quote(it) } ?: "null"
+        val errorArg = error?.let { JSONObject.quote(it) } ?: "null"
+        webView?.evaluateJavascript("window.ArdourBridge && ArdourBridge.luaSaved($id,$arg,$errorArg)", null)
+    }
+
+    private fun displayName(uri: Uri, fallback: String = "imported.wav"): String {
         contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
             if (c.moveToFirst()) {
                 val name = c.getString(0)
                 if (!name.isNullOrBlank()) return name.replace('/', '_')
             }
         }
-        return "imported.wav"
+        return fallback
     }
 
     private fun copyToCache(uri: Uri): String? = try {
@@ -101,8 +161,61 @@ class MainActivity : AppCompatActivity() {
         false
     }
 
+    private fun readLuaDocument(uri: Uri): Pair<String, String>? {
+        return try {
+            val name = displayName(uri, "imported.lua")
+            if (!name.endsWith(".lua", ignoreCase = true)) return null
+            val bytes = contentResolver.openInputStream(uri)?.use { input ->
+                val out = java.io.ByteArrayOutputStream()
+                val buffer = ByteArray(8192)
+                var total = 0
+                while (true) {
+                    val count = input.read(buffer)
+                    if (count < 0) break
+                    total += count
+                    if (total > MAX_LUA_BYTES) return null
+                    out.write(buffer, 0, count)
+                }
+                out.toByteArray()
+            } ?: return null
+            val decoder = StandardCharsets.UTF_8.newDecoder()
+                .onMalformedInput(CodingErrorAction.REPORT)
+                .onUnmappableCharacter(CodingErrorAction.REPORT)
+            name to decoder.decode(ByteBuffer.wrap(bytes)).toString()
+        } catch (t: Throwable) {
+            Log.w("Ardour", "cannot read the chosen Lua file: ${t.message}")
+            null
+        }
+    }
+
+    private fun writeLuaDocument(uri: Uri, source: String): Boolean {
+        return try {
+            val encoder = StandardCharsets.UTF_8.newEncoder()
+                .onMalformedInput(CodingErrorAction.REPORT)
+                .onUnmappableCharacter(CodingErrorAction.REPORT)
+            val encoded = encoder.encode(java.nio.CharBuffer.wrap(source))
+            if (encoded.remaining() > MAX_LUA_BYTES) return false
+            val bytes = ByteArray(encoded.remaining())
+            encoded.get(bytes)
+            contentResolver.openOutputStream(uri, "wt")?.use { it.write(bytes) } ?: return false
+            true
+        } catch (t: Throwable) {
+            Log.w("Ardour", "cannot save the Lua file: ${t.message}")
+            false
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        savedInstanceState?.let { state ->
+            pickerBusy = state.getBoolean("pickerBusy")
+            pendingPick = state.getInt("pendingPick")
+            pendingSave = state.getInt("pendingSave")
+            saving = state.getString("saving")
+            pendingLuaPick = state.getInt("pendingLuaPick")
+            pendingLuaSave = state.getInt("pendingLuaSave")
+            luaSavingSource = state.getString("luaSavingSource")
+        }
 
         /* the engine runs under a foreground service so that it survives the
          * screen going off and the user switching away; the service also owns
@@ -120,26 +233,74 @@ class MainActivity : AppCompatActivity() {
         )
         view.settings.javaScriptEnabled = true
         view.settings.domStorageEnabled = true
-        view.settings.allowFileAccess = true
-        view.webViewClient = WebViewClient()
+        // android_asset remains readable with arbitrary file/content access disabled.
+        view.settings.allowFileAccess = false
+        view.settings.allowContentAccess = false
+        view.settings.allowFileAccessFromFileURLs = false
+        view.settings.allowUniversalAccessFromFileURLs = false
+        view.webViewClient = object : WebViewClient() {
+            override fun shouldOverrideUrlLoading(view: WebView, url: String): Boolean {
+                val target = Uri.parse(url)
+                val localFrontend = target.scheme == "file" && target.authority == null &&
+                    target.path?.startsWith("/android_asset/web/") == true &&
+                    target.pathSegments.none { it == ".." }
+                return !localFrontend
+            }
+        }
         view.addJavascriptInterface(EngineBridge(host, { id ->
             runOnUiThread {
+                if (pickerBusy) { answerPick(id, null); return@runOnUiThread }
+                pickerBusy = true
                 pendingPick = id
                 try {
                     openAudio.launch(arrayOf("audio/*"))
                 } catch (t: Throwable) {
+                    pickerBusy = false
                     answerPick(id, null)
                 }
             }
         }, { id, path, name ->
             runOnUiThread {
+                if (pickerBusy) { answerSave(id, null); return@runOnUiThread }
+                pickerBusy = true
                 pendingSave = id
                 saving = path
                 try {
                     createFile.launch(name.ifEmpty { File(path).name })
                 } catch (t: Throwable) {
+                    pickerBusy = false
                     saving = null
                     answerSave(id, null)
+                }
+            }
+        }, { id ->
+            runOnUiThread {
+                if (pickerBusy) { answerLuaPick(id, null, null, "Another file picker is active."); return@runOnUiThread }
+                pickerBusy = true
+                pendingLuaPick = id
+                try { openLua.launch(arrayOf("text/*", "application/x-lua")) }
+                catch (t: Throwable) {
+                    pickerBusy = false
+                    answerLuaPick(id, null, null, "Unable to open the Lua file picker.")
+                }
+            }
+        }, { id, name, source ->
+            runOnUiThread {
+                if (pickerBusy) { answerLuaSave(id, null, "Another file picker is active."); return@runOnUiThread }
+                val safeName = name.substringAfterLast('/').substringAfterLast('\\').take(200)
+                    .let { if (it.endsWith(".lua", true)) it else "$it.lua" }
+                if (source.length > MAX_LUA_BYTES || source.toByteArray(StandardCharsets.UTF_8).size > MAX_LUA_BYTES) {
+                    answerLuaSave(id, null, "Lua source exceeds 256 KiB.")
+                    return@runOnUiThread
+                }
+                pickerBusy = true
+                pendingLuaSave = id
+                luaSavingSource = source
+                try { createLua.launch(safeName) }
+                catch (t: Throwable) {
+                    pickerBusy = false
+                    luaSavingSource = null
+                    answerLuaSave(id, null, "Unable to open the Lua save picker.")
                 }
             }
         }), "ArdourNative")

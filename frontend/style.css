@@ -18,7 +18,12 @@ input, select, button { background: #2a2e36; color: var(--fg); border: 1px solid
 input:not([type=range]) { flex: 1; min-width: 5em; width: 5em; }
 button:disabled { opacity: .4; }
 button.rolling { background: #2f4a31; border-color: var(--accent); }
-#clock { font-family: ui-monospace, monospace; font-size: 18px; margin-left: auto; }
+#transport { flex-wrap: nowrap; }
+#transport button, .history-tools button { flex: none; display: grid; place-items: center; width: 42px; min-height: 40px; padding: 0; }
+#transport svg, .history-tools svg { width: 16px; height: 16px; fill: currentColor; }
+.history-tools svg { fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
+.transport-readout { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: flex-end; gap: 0 10px; margin-left: auto; text-align: right; min-width: 0; }
+#clock { font-family: ui-monospace, monospace; font-size: 18px; white-space: nowrap; }
 #bbt { font-family: ui-monospace, monospace; font-size: 14px; color: var(--fg); }
 #musical-bar .field { display: flex; align-items: center; gap: 4px; font-size: 12px; color: var(--dim); }
 #musical-bar input { width: 4.6em; min-width: 4.6em; padding: 5px 6px; text-align: right; }
@@ -36,6 +41,7 @@ button.rolling { background: #2f4a31; border-color: var(--accent); }
 #tabs { display: flex; gap: 4px; border-bottom: 1px solid var(--line); }
 #tabs button { border: none; border-radius: 6px 6px 0 0; background: transparent; color: var(--dim); }
 #tabs button.active { background: var(--panel); color: var(--fg); }
+button:focus-visible, summary:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible { outline: 2px solid #9cbbff; outline-offset: 2px; }
 main { flex: 1; min-height: 0; min-width: 0; display: flex; }
 .view { display: none; flex: 1; min-width: 0; overflow: hidden; flex-direction: column; gap: 8px; min-height: 0; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 10px; }
 .view.active { display: flex; }
@@ -60,7 +66,17 @@ ul { list-style: none; padding: 0; margin: 4px 0; }
 #message { color: var(--hot); min-height: 1.4em; margin: 0; }
 
 /* editor */
-#timeline { flex: 1; min-height: 160px; display: flex; border: 1px solid var(--line); border-radius: 6px; overflow: hidden; background: #16181c; }
+#view-session { overflow-y: auto; }
+#editor-toolbar { position: relative; z-index: 5; display: flex; flex: none; align-items: center; gap: 6px; min-width: 0; }
+.history-tools { display: flex; gap: 4px; padding-right: 6px; border-right: 1px solid var(--line); }
+.tool-group summary { display: flex; align-items: center; gap: 6px; cursor: pointer; min-height: 40px; padding: 6px 10px; border: 1px solid #3a3f4a; border-radius: 6px; background: #2a2e36; list-style: none; }
+.tool-group summary::-webkit-details-marker { display: none; }
+.tool-group summary::after { content: ''; width: 5px; height: 5px; border-right: 1px solid currentColor; border-bottom: 1px solid currentColor; transform: translateY(-1px) rotate(45deg); }
+.tool-group[open] summary { background: #313f53; border-color: var(--sel); }
+.tool-panel { position: absolute; top: calc(100% + 5px); left: 0; width: 100%; max-width: 430px; max-height: 52vh; overflow: auto; padding: 12px; border: 1px solid #4a5160; border-radius: 6px; background: #232831; box-shadow: 0 8px 24px #0008; }
+.tool-panel h2:not(:first-child) { margin-top: 14px; }
+.tool-panel h2 { overflow-wrap: anywhere; }
+#timeline { flex: 1; min-height: 100px; display: flex; border: 1px solid var(--line); border-radius: 6px; overflow: hidden; background: #16181c; }
 #track-heads { width: 110px; flex: none; overflow: hidden; border-right: 1px solid var(--line); }
 .head-spacer { height: var(--ruler); border-bottom: 1px solid var(--line); }
 .track-head { height: var(--lane); padding: 6px; border-bottom: 1px solid var(--line); display: flex; flex-direction: column; justify-content: space-between; cursor: pointer; }
@@ -142,6 +158,24 @@ ul { list-style: none; padding: 0; margin: 4px 0; }
 #overlay-tools:empty { display: none; }
 #overlay-body { flex: 1; min-height: 0; width: 0; min-width: 100%; max-height: calc(100vh - 140px); overflow: auto; position: relative; }
 
+/* Lua library: source and output stay in the same scrollable workspace. */
+.lua-panel { display: grid; gap: 14px; padding: 12px; align-content: start; }
+.lua-library, .lua-workspace { display: grid; gap: 8px; align-content: start; min-width: 0; }
+.lua-library select, .lua-workspace input:not([type=range]), .lua-workspace textarea { width: 100%; min-width: 0; }
+.lua-workspace textarea, .lua-output { color: var(--fg); background: #15181d; border: 1px solid #424956; border-radius: 6px; padding: 10px; font: 14px/1.55 ui-monospace, monospace; }
+.lua-workspace textarea { min-height: 160px; height: 30vh; resize: vertical; white-space: pre; }
+.lua-workspace textarea[readonly] { color: #bbc3cf; }
+.lua-workspace h2 { margin: 4px 0 0; }
+.lua-output { min-height: 3em; max-height: 24vh; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; margin: 0; }
+.lua-feedback { margin: 0; color: #f6ba9f; overflow-wrap: anywhere; }
+.lua-feedback:empty { display: none; }
+.lua-confirm { border: 1px solid #9d6f4f; border-radius: 6px; padding: 8px; }
+.lua-confirm[hidden] { display: none; }
+
+@media (min-width: 760px) {
+  .lua-panel { grid-template-columns: minmax(164px, 1fr) minmax(0, 3fr); }
+}
+
 .roll { display: flex; position: relative; }
 .roll-keys { position: sticky; left: 0; z-index: 2; background: #222; flex: none; width: 38px; }
 .roll-key { height: 14px; font-size: 9px; line-height: 14px; padding-left: 3px; border-bottom: 1px solid #2c2c2c; color: #999; box-sizing: border-box; }
@@ -209,40 +243,21 @@ progress::-webkit-progress-bar { background: #0e1013; border-radius: 4px; }
 progress::-webkit-progress-value { background: var(--accent); border-radius: 4px; }
 progress[hidden] { display: none; }
 
-/* ---- phones --------------------------------------------------------------
- * A 1080x2340 phone is about 390 CSS px wide, so the editor's three tool bars
- * wrap into eight rows and leave the timeline - the one thing the view exists
- * for - a 150px sliver.  Below 620px the bars scroll sideways instead, one row
- * each, and the help text is clamped to two lines.  Measured on a Redmi Note 9
- * (M2007J22C, Android 12): the timeline went from ~130 to ~430 CSS px.
- */
+/* On phones the editor keeps one tool row, even when a group is open. */
 @media (max-width: 620px) {
   body { padding: 6px; gap: 6px; }
-  .bar.wrap {
-    flex-wrap: nowrap;
-    overflow-x: auto;
-    overflow-y: hidden;
-    scrollbar-width: none;
-    /* a scroll row needs its own touch lane, or the first swipe scrolls the
-       page instead of the row */
-    touch-action: pan-x;
-    /* the shadow sits on the padding box, so it stays at the edge while the
-       row scrolls: that edge is the only hint that there are more buttons to
-       the right, which is what made them undiscoverable on a phone */
-    box-shadow: inset -16px 0 12px -12px rgba(0, 0, 0, .9);
-  }
-  .bar.wrap::-webkit-scrollbar { display: none; }
-  .bar.wrap > * { flex: none; }
-  .bar.wrap > form { flex: 1 1 auto; flex-wrap: nowrap; }
-  .bar.wrap > .spacer { flex: 1 0 8px; }
-  #add-track input { flex: 1 1 5em; }
-  #view-editor .hint {
-    display: -webkit-box;
-    -webkit-box-orient: vertical;
-    -webkit-line-clamp: 2;
-    overflow: hidden;
-  }
-  #timeline { min-height: 220px; }
+  header { gap: 2px 8px; }
+  #tabs { order: 2; border-bottom: 0; border-top: 1px solid var(--line); }
+  #tabs button { flex: 1; min-height: 44px; border-radius: 0 0 6px 6px; }
+  #message { order: 1; }
+  #message:empty { display: none; }
+  #clock { font-size: 15px; }
+  #transport button, .history-tools button { width: 44px; min-height: 44px; }
+  .tool-group summary { min-height: 44px; padding-left: 8px; padding-right: 8px; }
+  .tool-panel input, .tool-panel select, .tool-panel button { min-height: 44px; }
+  .editor-hint { display: none; }
+  .lua-panel input, .lua-panel select, .lua-panel button { min-height: 44px; }
+  #overlay-body { max-height: none; }
   #track-heads { width: 88px; }
   /* 88px minus padding minus the rec and automation buttons leaves about
      30px for the name, which is what turned "Vocals" into "V…".  Let the name
@@ -253,4 +268,14 @@ progress[hidden] { display: none; }
     flex: 1 0 100%;
     font-size: 12px;
   }
+}
+
+@media (max-width: 340px) {
+  #editor-toolbar { gap: 4px; }
+  .tool-group { flex: 1; min-width: 0; }
+  .tool-group summary { justify-content: center; gap: 4px; padding-left: 4px; padding-right: 4px; font-size: 12px; }
+  .tool-group summary::after { flex: none; }
+  .history-tools button { width: 40px; }
+  .history-tools { padding-right: 4px; }
+  #bbt { font-size: 12px; }
 }

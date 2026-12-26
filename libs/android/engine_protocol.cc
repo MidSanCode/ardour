@@ -71,6 +71,9 @@
 #include "ardour/automation_list.h"
 #include "ardour/io.h"
 #include "ardour/location.h"
+#include "lua/lua.h"
+#include "lua/lauxlib.h"
+#include "lua/lualib.h"
 #include "ardour/midi_port.h"
 #include "ardour/midi_model.h"
 #include "ardour/midi_region.h"
@@ -184,6 +187,30 @@ skip_ws (std::string const& s, size_t& i)
 }
 
 static bool
+parse_hex4 (std::string const& s, size_t at, unsigned int& value)
+{
+	if (at + 4 > s.size ()) {
+		return false;
+	}
+	value = 0;
+	for (size_t n = 0; n < 4; ++n) {
+		char const c = s[at + n];
+		unsigned int digit;
+		if (c >= '0' && c <= '9') {
+			digit = c - '0';
+		} else if (c >= 'a' && c <= 'f') {
+			digit = c - 'a' + 10;
+		} else if (c >= 'A' && c <= 'F') {
+			digit = c - 'A' + 10;
+		} else {
+			return false;
+		}
+		value = (value << 4) | digit;
+	}
+	return true;
+}
+
+static bool
 parse_string (std::string const& s, size_t& i, std::string& out)
 {
 	if (i >= s.size () || s[i] != '"') {
@@ -194,17 +221,36 @@ parse_string (std::string const& s, size_t& i, std::string& out)
 		if (s[i] == '\\' && i + 1 < s.size ()) {
 			++i;
 			switch (s[i]) {
+				case '"': out += '"'; break;
+				case '\\': out += '\\'; break;
+				case '/': out += '/'; break;
+				case 'b': out += '\b'; break;
+				case 'f': out += '\f'; break;
 				case 'n': out += '\n'; break;
 				case 't': out += '\t'; break;
 				case 'r': out += '\r'; break;
-				case 'u':
-					/* only the ASCII range is needed for names here */
-					if (i + 4 < s.size ()) {
-						out += (char) strtol (s.substr (i + 1, 4).c_str (), 0, 16);
-						i += 4;
+				case 'u': {
+					unsigned int cp;
+					if (!parse_hex4 (s, i + 1, cp)) {
+						return false;
 					}
+					i += 4;
+					if (cp >= 0xd800 && cp <= 0xdbff) {
+						unsigned int low;
+						if (i + 6 >= s.size () || s[i + 1] != '\\' || s[i + 2] != 'u' || !parse_hex4 (s, i + 3, low) || low < 0xdc00 || low > 0xdfff) {
+							return false;
+						}
+						cp = 0x10000 + ((cp - 0xd800) << 10) + (low - 0xdc00);
+						i += 6;
+					} else if (cp >= 0xdc00 && cp <= 0xdfff) {
+						return false;
+					}
+					char utf8[6];
+					int const bytes = g_unichar_to_utf8 (cp, utf8);
+					out.append (utf8, bytes);
 					break;
-				default: out += s[i]; break;
+				}
+				default: return false;
 			}
 		} else {
 			out += s[i];
@@ -268,6 +314,273 @@ parse_params (std::string const& s, Params& p)
 		}
 		return false;
 	}
+}
+
+/* Android's first Lua feature is a private, inert snippet library.  These
+ * files intentionally do not live in LuaScripting's scan path. */
+static std::string lua_library_dir;
+
+static bool
+valid_lua_id (std::string const& id)
+{
+	if (id.empty () || id.size () > 64) {
+		return false;
+	}
+	for (char c : id) {
+		if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+		      (c >= '0' && c <= '9') || c == '_' || c == '-')) {
+			return false;
+		}
+	}
+	return id != "." && id != "..";
+}
+
+static std::string
+lua_file (std::string const& id)
+{
+	return Glib::build_filename (lua_library_dir, id + ".lua");
+}
+
+static std::string
+m_lua_list ()
+{
+	if (lua_library_dir.empty ()) {
+		return error_reply ("Lua library is not initialized");
+	}
+	Glib::Dir dir (lua_library_dir);
+	std::string j = "{\"ok\":true,\"capabilities\":{\"run\":true,\"actions\":false,\"session\":false,\"hooks\":false},\"scripts\":[";
+	bool first = true;
+	for (Glib::Dir::iterator i = dir.begin (); i != dir.end (); ++i) {
+		std::string const file = *i;
+		if (file.size () <= 4 || file.substr (file.size () - 4) != ".lua") {
+			continue;
+		}
+		std::string const id = file.substr (0, file.size () - 4);
+		if (!valid_lua_id (id)) {
+			continue;
+		}
+		j += (first ? "" : ",") + std::string ("{\"id\":") + q (id) +
+			",\"name\":" + q (id) + ",\"type\":\"snippet\",\"description\":\"\",\"writable\":true,\"runnable\":true}";
+		first = false;
+	}
+	return j + "]}";
+}
+
+static std::string
+m_lua_get (Params const& p)
+{
+	std::string const id = p.find ("id") == p.end () ? "" : p.find ("id")->second;
+	if (!valid_lua_id (id)) {
+		return error_reply ("invalid Lua script id");
+	}
+	gchar* contents = 0;
+	gsize length = 0;
+	GError* error = 0;
+	if (!g_file_get_contents (lua_file (id).c_str (), &contents, &length, &error)) {
+		std::string message = error ? error->message : "script not found";
+		if (error) g_error_free (error);
+		return error_reply (message);
+	}
+	if (length > 262144) {
+		g_free (contents);
+		return error_reply ("Lua script exceeds 256 KiB limit");
+	}
+	std::string const source (contents, length);
+	g_free (contents);
+	return "{\"ok\":true,\"id\":" + q (id) + ",\"source\":" + q (source) + "}";
+}
+
+static std::string
+m_lua_save (Params const& p)
+{
+	std::string id;
+	Params::const_iterator i = p.find ("id");
+	bool const updating = i != p.end ();
+	if (i != p.end ()) {
+		id = i->second;
+	} else {
+		i = p.find ("name");
+		if (i != p.end ()) id = i->second;
+	}
+	if (!updating && id.size () > 4 && id.substr (id.size () - 4) == ".lua") id.resize (id.size () - 4);
+	Params::const_iterator source = p.find ("source");
+	if (!valid_lua_id (id)) return error_reply ("id or name must be 1-64 ASCII letters, digits, '_' or '-'; name may end in .lua");
+	if (source == p.end ()) return error_reply ("source is required");
+	if (source->second.size () > 262144) return error_reply ("Lua script exceeds 256 KiB limit");
+	bool const exists = Glib::file_test (lua_file (id), Glib::FILE_TEST_IS_REGULAR);
+	if (updating && !exists) return error_reply ("script id not found");
+	if (!updating && exists) return error_reply ("a script with that name already exists; provide id to update it");
+	GError* error = 0;
+	if (!g_file_set_contents (lua_file (id).c_str (), source->second.data (), source->second.size (), &error)) {
+		std::string message = error ? error->message : "could not save Lua script";
+		if (error) g_error_free (error);
+		return error_reply (message);
+	}
+	return "{\"ok\":true,\"id\":" + q (id) + ",\"name\":" + q (id) + "}";
+}
+
+static std::string
+m_lua_delete (Params const& p)
+{
+	Params::const_iterator i = p.find ("id");
+	if (i == p.end () || !valid_lua_id (i->second)) return error_reply ("invalid Lua script id");
+	if (g_unlink (lua_file (i->second).c_str ()) != 0) return error_reply ("script not found or could not be deleted");
+	return "{\"ok\":true,\"id\":" + q (i->second) + "}";
+}
+
+static thread_local unsigned int lua_instruction_budget = 0;
+
+static void
+lua_budget_hook (lua_State* L, lua_Debug*)
+{
+	if (lua_instruction_budget <= 1000) {
+		lua_instruction_budget = 0;
+		luaL_error (L, "instruction budget exceeded");
+		return;
+	}
+	lua_instruction_budget -= 1000;
+}
+
+struct LuaOutput {
+	std::string text;
+	bool truncated;
+	LuaOutput () : truncated (false) {}
+	void append (std::string const& line) {
+		static size_t const limit = 16384;
+		if (text.size () >= limit) { truncated = true; return; }
+		size_t const input_limit = std::min (line.size (), limit - text.size ());
+		/* Lua strings are byte strings; they need not be UTF-8.  JSON and the
+		 * JNI String boundary do, so replace invalid sequences before replying.
+		 * Cap the conversion input too; a large binary print must not expand
+		 * into an unbounded temporary allocation. */
+		gchar* valid = g_utf8_make_valid (line.data (), input_limit);
+		std::string const safe_line = valid ? valid : "";
+		g_free (valid);
+		if (line.size () > input_limit) truncated = true;
+		if (safe_line.size () > limit - text.size ()) {
+			text.append (safe_line, 0, limit - text.size ());
+			truncated = true;
+		} else {
+			if (!text.empty ()) text += '\n';
+			text += safe_line;
+			if (text.size () > limit) { text.resize (limit); truncated = true; }
+		}
+	}
+};
+
+struct LuaMemory {
+	size_t used;
+	size_t limit;
+	LuaOutput* output;
+	LuaMemory () : used (0), limit (8 * 1024 * 1024), output (0) {}
+};
+
+static void*
+lua_bounded_alloc (void* ud, void* ptr, size_t osize, size_t nsize)
+{
+	LuaMemory* memory = static_cast<LuaMemory*> (ud);
+	if (nsize == 0) {
+		if (ptr) {
+			memory->used = osize > memory->used ? 0 : memory->used - osize;
+			free (ptr);
+		}
+		return 0;
+	}
+	size_t const old_size = ptr ? osize : 0;
+	if (nsize > memory->limit || memory->used - old_size > memory->limit - nsize) return 0;
+	void* next = realloc (ptr, nsize);
+	if (!next) return 0;
+	memory->used = memory->used - old_size + nsize;
+	return next;
+}
+
+static int
+lua_capture_print (lua_State* L)
+{
+	LuaOutput* output = static_cast<LuaOutput*> (lua_touserdata (L, lua_upvalueindex (1)));
+	std::string line;
+	int const count = lua_gettop (L);
+	for (int n = 1; n <= count; ++n) {
+		size_t length = 0;
+		const char* value = luaL_tolstring (L, n, &length);
+		if (n > 1) line += '\t';
+		if (value) line.append (value, length);
+		lua_pop (L, 1);
+		if (line.size () > 16384) { line.resize (16384); output->truncated = true; break; }
+	}
+	output->append (line);
+	return 0;
+}
+
+static std::string
+m_lua_run (Params const& p)
+{
+	std::string source;
+	Params::const_iterator i = p.find ("source");
+	if (i != p.end ()) {
+		source = i->second;
+	} else {
+		i = p.find ("id");
+		if (i == p.end () || !valid_lua_id (i->second)) return error_reply ("provide source or a valid script id");
+		gchar* contents = 0;
+		gsize length = 0;
+		GError* error = 0;
+		if (!g_file_get_contents (lua_file (i->second).c_str (), &contents, &length, &error)) {
+			std::string message = error ? error->message : "script not found";
+			if (error) g_error_free (error);
+			return error_reply (message);
+		}
+		if (length > 262144) { g_free (contents); return error_reply ("Lua script exceeds 256 KiB limit"); }
+		source.assign (contents, length);
+		g_free (contents);
+	}
+	if (source.size () > 262144) return error_reply ("Lua script exceeds 256 KiB limit");
+
+	/* Fresh state, fixed allocator, and only selected standard libraries.  Do
+	 * not use LuaState here: it opens every library before sandboxing globals. */
+	LuaOutput output;
+	LuaMemory memory;
+	memory.output = &output;
+	lua_State* L = lua_newstate (lua_bounded_alloc, &memory);
+	if (!L) return error_reply ("could not allocate sandboxed Lua state");
+	luaL_requiref (L, "_G", luaopen_base, 1); lua_pop (L, 1);
+	luaL_requiref (L, LUA_TABLIBNAME, luaopen_table, 1); lua_pop (L, 1);
+	luaL_requiref (L, LUA_STRLIBNAME, luaopen_string, 1); lua_pop (L, 1);
+	luaL_requiref (L, LUA_MATHLIBNAME, luaopen_math, 1); lua_pop (L, 1);
+	/* Pattern matching and bytecode dumping are C-side operations: a VM count
+	 * hook cannot bound their wall time, so do not expose them in the engine. */
+	lua_getglobal (L, LUA_STRLIBNAME);
+	for (char const* name : {"dump", "find", "match", "gmatch", "gsub"}) {
+		lua_pushnil (L);
+		lua_setfield (L, -2, name);
+	}
+	lua_pop (L, 1);
+	for (char const* name : {"load", "loadfile", "dofile", "require", "collectgarbage", "pcall", "xpcall"}) {
+		lua_pushnil (L);
+		lua_setglobal (L, name);
+	}
+	lua_pushlightuserdata (L, &output);
+	lua_pushcclosure (L, lua_capture_print, 1);
+	lua_setglobal (L, "print");
+	lua_instruction_budget = 200000;
+	lua_sethook (L, lua_budget_hook, LUA_MASKCOUNT, 1000);
+	int status = luaL_loadbufferx (L, source.data (), source.size (), "mobile-snippet", "t");
+	if (status == 0) status = lua_pcall (L, 0, 0, 0);
+	lua_sethook (L, 0, 0, 0);
+	lua_instruction_budget = 0;
+	if (status != 0) {
+		const char* e = lua_tostring (L, -1);
+		output.append (std::string ("Error: ") + (e ? e : "Lua execution failed"));
+	}
+	lua_close (L);
+	if (status != 0) return "{\"ok\":false,\"error\":" + q (output.text) + ",\"truncated\":" + (output.truncated ? "true" : "false") + "}";
+	return "{\"ok\":true,\"output\":" + q (output.text) + ",\"truncated\":" + (output.truncated ? "true" : "false") + "}";
+}
+
+static std::string
+m_lua_unsupported (std::string const& feature)
+{
+	return error_reply ("Lua " + feature + " is not supported on Android; use the standalone snippet console");
 }
 
 /* ---------------------------------------------------------------------------
@@ -488,6 +801,7 @@ status_json ()
 {
 	AudioEngine* engine = AudioEngine::instance ();
 	std::string j = "{\"ok\":true";
+	j += ",\"lua_scripts\":true,\"lua\":{\"actions\":false,\"session\":false,\"hooks\":false,\"run\":true}";
 	j += std::string (",\"initialized\":") + (initialized ? "true" : "false");
 	j += std::string (",\"running\":") + (engine_running () ? "true" : "false");
 	if (engine) {
@@ -541,6 +855,10 @@ do_init (Paths const& paths)
 
 	sessions_root = Glib::build_filename (paths.user_dir, "sessions");
 	g_mkdir_with_parents (sessions_root.c_str (), 0755);
+	/* Keep mobile library code out of Ardour's Lua search paths: saving or
+	 * listing a snippet must never make it executable as a session script. */
+	lua_library_dir = Glib::build_filename (paths.user_dir, "lua-library");
+	g_mkdir_with_parents (lua_library_dir.c_str (), 0700);
 	cache_dir = paths.cache_dir;
 
 	log_receiver.listen_to (PBD::info);
@@ -3834,6 +4152,14 @@ dispatch (std::string const& method, Params& p)
 	if (method == "engine.status") {
 		return status_json ();
 	}
+	if (method == "lua.list") return m_lua_list ();
+	if (method == "lua.get") return m_lua_get (p);
+	if (method == "lua.save") return m_lua_save (p);
+	if (method == "lua.delete") return m_lua_delete (p);
+	if (method == "lua.actions.list" || method == "lua.actions.bind" || method == "lua.actions.unbind" || method == "lua.actions.call") return m_lua_unsupported ("actions");
+	if (method == "lua.session.list" || method == "lua.session.load" || method == "lua.session.unload") return m_lua_unsupported ("session scripts");
+	if (method == "lua.hooks.list" || method == "lua.hooks.bind" || method == "lua.hooks.unbind") return m_lua_unsupported ("hooks");
+	if (method == "lua.run") return m_lua_run (p);
 	if (method == "engine.buffer") {
 		return m_engine_buffer (p);
 	}

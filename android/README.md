@@ -51,6 +51,26 @@ returns one JSON object.  The methods are implemented in
 | musical timeline | `tempo.get`, `tempo.set`, `meter.set`, `loop.set`, `loop.clear`, `click.set`, `grid` |
 | markers | `markers.list`, `marker.add`, `marker.move`, `marker.remove` |
 | meters / MIDI | `meters`, `midi.send` |
+| Lua snippets | `lua.list`, `lua.get`, `lua.save`, `lua.delete`, `lua.run` |
+
+### Lua on Android
+
+The shared editor and Session views open the same script library/console. The
+Android library is private app data (`<user_dir>/lua-library`), separate from
+Ardour's desktop Lua script search paths. Files can be imported/exported with
+the Android document picker; imports are drafts and are never executed on
+open. Saving and deleting apply only to library files. Running is an explicit
+action in a fresh Lua state with an 8 MiB allocator limit, a 200,000-instruction
+hook budget, text-only source and bounded console output. The runtime exposes
+base, table, string (without pattern matching/bytecode dump) and math; it has no
+session bindings, file/network APIs, OS, package loader, debug or coroutine
+library. As with any in-process runtime, the VM instruction budget does not
+interrupt a long-running C library operation, so the exposed libraries are
+kept deliberately small.
+
+Desktop Action Scripts, Action Hooks and Session Scripts are **not yet ported**
+to Android. Their protocol methods return an explicit unsupported error; the
+mobile editor does not pretend these capabilities are available.
 
 ## Building
 
